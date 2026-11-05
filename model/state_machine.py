@@ -98,6 +98,18 @@ class StateMachine:
     # 用于拦截「只和自己比」导致的加速冲顶假阳性（如跌250天反弹）
     RS_CROSS_LEADER_PCT = 80
 
+    # ⑨底背离确认闸门：增强+下跌 必须同时满足以下两条才判⑨，否则降级为 ⑧下跌中继
+    #   rs_momentum > 0                 ：RS 斜率真转正（不是「相对自己百分位高、实则仍在跌」）
+    #   rs_momentum_cross_pct >= 50     ：横截面至少中位（不是只比基准少跌一点）
+    # 依据 3 个月回测：原⑨作为「买入」20日命中率仅 13.1% < 市场 23%，是净亏信号，
+    # 多数⑨由「RS百分位>70 但 RS斜率仍为负 / 横截面垫底」触发，需闸门过滤。
+    RS_CROSS_GATE_9 = 50
+
+    # 状态逻辑版本戳：随判定规则变更而自增。
+    # 写入状态快照；远端加载快照时若版本不符则全量重算，
+    # 保证部署新规则后远端一定用新逻辑（解决「跑了哪版」痛点）。
+    STATE_LOGIC_VERSION = "2026-11-05-v2"
+
     # 想法2 绝对值斜率门槛（双保险）：③加速冲顶 / ⑥弱转强 要求 RS动量显著为正
     #   rs_momentum > 0 且 rs_momentum > K × rolling_std(rs_momentum)
     # 自适应阈值（K×自身波动），避免银行/半导体斜率量级差异导致固定阈值失灵；
@@ -360,7 +372,41 @@ class StateMachine:
             down = np.where(trend_norm == "上涨", self.STATE_2, self.STATE_5)
             state[weak_enh] = down[weak_enh]
 
+        # ⑨底背离确认闸门：增强+下跌 必须 RS 斜率真转正 且 横截面至少中位，
+        # 否则只是「跌得比基准少」的下跌中继，降级为 ⑧。
+        if rsm is not None and cross is not None:
+            nine_mask = (rs_dir == "增强") & (trend_norm == "下跌")
+            nine_ok = (
+                nine_mask
+                & ~np.isnan(rsm) & (rsm > 0)
+                & ~np.isnan(cross) & (cross >= self.RS_CROSS_GATE_9)
+            )
+            state[nine_mask & ~nine_ok] = self.STATE_8
+
         return pd.Series(state, index=df.index)
+
+    # ============================================================
+    # 状态序列平滑（降抖）
+    # ============================================================
+    @staticmethod
+    def _smooth_states(states: pd.Series, window: int = 3) -> pd.Series:
+        """
+        因果模态平滑（不向前看）：消除单日抖动。
+
+        每个位置取窗口 [i-window+1 .. i]（仅过去与当天，无前看）内的众数作为该日状态。
+        单日跳变（只占 1/3）不会改变众数，从而抑制 1 日假信号；
+        真实状态切换需连续 ≥2 日才被采纳，等效最短持续期。
+        依据 3 个月回测：原规则平均每板块切换 18.3 次（停留 3.2 天），
+        39% 买入信号次日即翻脸，平滑后显著收敛。
+        """
+        arr = np.asarray(states.values, dtype=object)
+        out = arr.copy()
+        for i in range(len(arr)):
+            start = max(0, i - window + 1)
+            win = arr[start:i + 1]
+            vals, counts = np.unique(win, return_counts=True)
+            out[i] = vals[int(np.argmax(counts))]
+        return pd.Series(out, index=states.index)
 
     # ============================================================
     # 读取指标数据
@@ -502,6 +548,9 @@ class StateMachine:
         # 向量化状态判断（替代慢速的 iterrows 循环）
         merged["state"] = self._determine_states_vectorized(merged)
 
+        # 因果模态平滑（窗口3）：抑制单日抖动，等效最短持续期
+        merged["state"] = self._smooth_states(merged["state"], window=3)
+
         # 过滤掉RS动量分位数为NaN的行
         merged = merged.dropna(subset=["rs_momentum_percentile"])
 
@@ -555,9 +604,20 @@ class StateMachine:
             try:
                 cached = pd.read_parquet(snapshot_path)
                 if not cached.empty and "date" in cached.columns:
+                    lv = cached.get("logic_version")
+                    version_ok = False
+                    if lv is not None and len(lv) > 0:
+                        try:
+                            version_ok = str(lv.iloc[0]) == str(self.STATE_LOGIC_VERSION)
+                        except Exception:
+                            version_ok = False
                     if is_snapshot_stale(snapshot_path, rs_dir):
                         logger.warning(
                             f"快照过期(底层RS已更新)，丢弃并全量重算")
+                    elif not version_ok:
+                        logger.warning(
+                            f"快照逻辑版本不符(快照={lv}, 当前={self.STATE_LOGIC_VERSION})，"
+                            f"丢弃并全量重算")
                     else:
                         snap_date = str(pd.to_datetime(cached["date"]).max().date())
                         logger.info(f"从快照缓存加载板块状态, {len(cached)} 个板块, "
@@ -647,6 +707,9 @@ class StateMachine:
         # 添加日期列用于快照判断
         # 使用实际数据日期（而非计算时的系统日期）
         result_df["date"] = date or (max_data_date or pd.Timestamp.now().strftime("%Y-%m-%d"))
+
+        # 写入逻辑版本戳：远端加载时版本不符即全量重算（保证部署后用新规则）
+        result_df["logic_version"] = self.STATE_LOGIC_VERSION
 
         # 保存快照缓存
         try:

@@ -52,13 +52,20 @@ class PriceTrend:
     # 趋势分类（纯均线排列）
     # ============================================================
     @staticmethod
-    def _classify(ma5, ma20, ma60, consec_death, consec_gold):
+    def _classify(ma5, ma20, ma60, consec_death, consec_gold, ma20_slope=0.0):
         """
         根据当日均线排列 + 连续穿越天数，返回 (趋势, 角标)。
         角标：负=死叉破位天数(绿)，正=金叉破位天数(红)，0=无角标。
+
+        「上涨」需 MA20 斜率 > 0 确认：MA5>MA20>MA60 但 MA20 已走平/拐头（斜率<=0）
+        视为末端滞涨，降级为「横盘」（保留金叉正角标），避免追在高点。
+        依据 3 个月回测：原「上涨」标签常在区间末端才触发、随后均值回归，
+        加斜率确认后其与未来收益的排序更干净。
         """
         if ma5 > ma20 > ma60:
-            return "上涨", 0
+            if ma20_slope > 0:
+                return "上涨", 0
+            return "横盘", consec_gold
         if ma5 < ma20 < ma60:
             return "下跌", 0
         if ma5 < ma20:        # 死叉但未击穿 60（隐含 ma5 > ma60）
@@ -199,7 +206,7 @@ class PriceTrend:
                 trends.append("数据不足")
                 badges.append(0)
                 continue
-            t, b = self._classify(m5, m20, m60, cd, cg)
+            t, b = self._classify(m5, m20, m60, cd, cg, ma20_slope.iloc[i])
             trends.append(t)
             badges.append(b)
 
