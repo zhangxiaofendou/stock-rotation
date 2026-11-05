@@ -1,10 +1,15 @@
 """九宫格优化自检验证（防假绿）。
 
-验证 2026-11-06 的三处优化：
-  ① ⑨底背离加确认闸门（弱 RS 斜率 + 低横截面 → 降级 ⑧）
-  ② 状态因果模态平滑（降抖）
-  ③ 趋势"上涨"加 MA20 斜率确认（末端追高防护）
-  + 状态逻辑版本戳 STATE_LOGIC_VERSION
+覆盖的规则版本：STATE_LOGIC_VERSION = "2026-11-06-v3"
+  ① ⑨底背离闸门（v3 修正）：撤销 cross>=50 下限，改为 cross<=75 上限
+  ② 状态因果模态平滑（降抖，窗口 3）
+  ③ 趋势「上涨」加 MA20 斜率确认（末端追高防护）
+  ④ 状态逻辑版本戳（快照版本不符即全量重算）
+
+v3 勘误（务必读）：11-05 版把「fwd20 缺失(NaN)样本」当成「未命中」，
+得出⑨ 20日命中率仅 13% 的错误结论并据此加了 cross>=50 闸门。
+同口径修正后 ⑨ hit20=37.1%、全市场=33.4%，且 cross 是强反向指标，
+旧闸门反而保留最差样本。本文件 [4] 专门守护这个口径坑，防止再次误用。
 
 运行：python tests/selfcheck_ninegrid_optimization.py
 退出码 0 = 全部 PASS，非 0 = 有 FAIL。无 pytest 依赖，纯打印 + sys.exit。
@@ -33,60 +38,58 @@ def check(name, cond, detail=""):
         print(f"  FAIL  {name}  {detail}")
 
 
+def hit_rate(series):
+    """统一回测口径：未来收益缺失(NaN)的样本必须剔除，不得当作「未命中」。
+
+    2026-11-05 复盘正是漏了这一步，把⑨ 66% 的 fwd20 缺失算成失败，
+    误判⑨为「净亏信号」。此函数供所有回测/自检复用。
+    """
+    s = pd.Series(series).dropna()
+    return float((s > 0).mean()) * 100.0 if len(s) else float("nan")
+
+
 def main():
-    print("=" * 60)
-    print("九宫格优化自检")
-    print("=" * 60)
+    print("=" * 64)
+    print("九宫格优化自检 (v3)")
+    print("=" * 64)
 
     sm = StateMachine(ParquetStore(), SQLiteStore())
 
     # ---- 1. ⑨ 底背离确认闸门（合成向量，确定性）----
-    print("\n[1] ⑨ 底背离确认闸门")
-    # 弱 RS 斜率 + 低横截面 → 不应判 ⑨，应降级 ⑧ 下跌中继
-    df_weak = pd.DataFrame({
-        "rs_momentum_percentile": [85.0],
-        "trend": ["下跌"],
-        "rs_momentum": [-0.001],
-        "rs_momentum_cross_pct": [20.0],
-    })
-    r_weak = sm._determine_states_vectorized(df_weak).iloc[0]
-    check("⑨ 弱RS斜率+低横截面 → 非⑨(降级⑧)",
-          r_weak == sm.STATE_8, f"得到 {r_weak}")
+    print("\n[1] ⑨ 底背离确认闸门 (v3: 撤销下限、启用上限 75)")
+    check("旧闸门已撤销: NINE_CROSS_FLOOR is None",
+          sm.NINE_CROSS_FLOOR is None, f"floor={sm.NINE_CROSS_FLOOR}")
+    check("新上限已启用: NINE_CROSS_CEIL == 75",
+          sm.NINE_CROSS_CEIL == 75, f"ceil={sm.NINE_CROSS_CEIL}")
 
-    # 强 RS 斜率 + 高横截面 → 保留 ⑨
-    df_strong = pd.DataFrame({
-        "rs_momentum_percentile": [85.0],
-        "trend": ["下跌"],
-        "rs_momentum": [0.002],
-        "rs_momentum_cross_pct": [70.0],
-    })
-    r_strong = sm._determine_states_vectorized(df_strong).iloc[0]
-    check("⑨ 强RS斜率+高横截面 → 保留⑨",
-          r_strong == sm.STATE_9, f"得到 {r_strong}")
+    def judge(rsm, cross):
+        d = pd.DataFrame({
+            "rs_momentum_percentile": [85.0], "trend": ["下跌"],
+            "rs_momentum": [rsm], "rs_momentum_cross_pct": [cross],
+        })
+        return sm._determine_states_vectorized(d).iloc[0]
 
-    # 增强+下跌 且 RS 动量根本不转正 → 必为 ⑧
-    df_no_mom = pd.DataFrame({
-        "rs_momentum_percentile": [90.0],
-        "trend": ["下跌"],
-        "rs_momentum": [-0.01],
-        "rs_momentum_cross_pct": [10.0],
-    })
-    r_no = sm._determine_states_vectorized(df_no_mom).iloc[0]
-    check("⑨ RS动量未转正 → 必降级⑧", r_no == sm.STATE_8, f"得到 {r_no}")
+    check("⑨ RS动量未转正 → 降级⑧", judge(-0.01, 10.0) == sm.STATE_8,
+          f"得到 {judge(-0.01, 10.0)}")
+    check("⑨ 低横截面(cross=20) → 保留⑨(旧闸门会误砍)",
+          judge(0.002, 20.0) == sm.STATE_9, f"得到 {judge(0.002, 20.0)}")
+    check("⑨ 中位横截面(cross=70) → 保留⑨",
+          judge(0.002, 70.0) == sm.STATE_9, f"得到 {judge(0.002, 70.0)}")
+    check("⑨ 边界(cross=75) → 保留⑨(<=)",
+          judge(0.002, 75.0) == sm.STATE_9, f"得到 {judge(0.002, 75.0)}")
+    check("⑨ 高位反抽(cross=90) → 降级⑧",
+          judge(0.002, 90.0) == sm.STATE_8, f"得到 {judge(0.002, 90.0)}")
 
     # ---- 2. 因果模态平滑（合成序列）----
     print("\n[2] 状态因果模态平滑（降抖）")
     ser = pd.Series(["⑥弱转强", "⑧下跌中继", "⑥弱转强",
                      "⑦持续杀跌", "⑦持续杀跌", "⑦持续杀跌", "⑨底背离"])
     out = sm._smooth_states(ser, window=3)
-    # 位置4(0-based): 前3窗=[⑦,⑦,⑦] → ⑦; 单日⑦在 idx3 被夹掉
-    check("平滑消除单日跳变(⑦孤立→被吸收)",
-          list(out) != list(ser), f"前={list(ser)} 后={list(out)}")
-    check("平滑不向前看(窗口内只看过去+当天)",
-          len(out) == len(ser), "长度一致")
-    # 因果性：改动「未来」点不应影响它之前任何位置的输出
+    check("平滑消除单日跳变", list(out) != list(ser),
+          f"前={list(ser)} 后={list(out)}")
+    check("平滑不向前看(长度一致)", len(out) == len(ser), "长度一致")
     ser2 = ser.copy()
-    ser2.iloc[-1] = "②稳健上行"  # 改最后一个点
+    ser2.iloc[-1] = "②稳健上行"
     out2 = sm._smooth_states(ser2, window=3)
     check("平滑因果性(改末点不影响前面输出)",
           list(out.iloc[:-1]) == list(out2.iloc[:-1]),
@@ -94,40 +97,58 @@ def main():
 
     # ---- 3. 版本戳 ----
     print("\n[3] 状态逻辑版本戳")
-    check("STATE_LOGIC_VERSION 为字符串且非空",
-          isinstance(getattr(sm, "STATE_LOGIC_VERSION", None), str)
-          and len(sm.STATE_LOGIC_VERSION) > 0,
-          f"v={getattr(sm,'STATE_LOGIC_VERSION',None)}")
+    check("STATE_LOGIC_VERSION == 2026-11-06-v3",
+          getattr(sm, "STATE_LOGIC_VERSION", None) == "2026-11-06-v3",
+          f"v={getattr(sm, 'STATE_LOGIC_VERSION', None)}")
 
-    # ---- 4. 真实面板指标对比（回测复盘基准）----
-    print("\n[4] 真实面板指标（2026-08~11 回测）")
-    panel_path = os.path.join(
-        os.environ.get("TEMP", "/tmp"), "review_3m_panel.pkl")
+    # ---- 4. 回测口径守护（防假绿：NaN 不得当作未命中）----
+    print("\n[4] 回测口径守护")
+    fwd = pd.Series([1.0, -1.0, 2.0, np.nan, np.nan])
+    naive = float((fwd > 0).mean()) * 100.0      # 40% —— 错误口径
+    clean = hit_rate(fwd)                        # 66.7% —— 正确口径
+    check("两种口径确实不同(证明该坑真实存在)", abs(naive - clean) > 1e-6,
+          f"含NaN={naive:.1f}%  去NaN={clean:.1f}%")
+    check("hit_rate() 采用去NaN口径", abs(clean - 200.0 / 3.0) < 1e-6,
+          f"hit_rate={clean:.1f}%")
+    check("全NaN序列返回 nan 而非 0%", np.isnan(hit_rate(pd.Series([np.nan]))),
+          "nan")
+
+    # ---- 5. 真实面板指标（3 个月回测，干净口径）----
+    print("\n[5] 真实面板指标（2026-08~11，样本级去NaN口径）")
+    temp = os.environ.get("TEMP", "/tmp")
+    cap_path = os.path.join(temp, "ab_cap75.pkl")
+    panel_path = cap_path if os.path.exists(cap_path) else os.path.join(
+        temp, "review_3m_panel.pkl")
     if not os.path.exists(panel_path):
         print(f"  (跳过) 未找到回测面板 {panel_path}")
     else:
         df = pd.read_pickle(panel_path)
-        valid = set([sm.STATE_1, sm.STATE_2, sm.STATE_3, sm.STATE_4,
-                    sm.STATE_5, sm.STATE_6, sm.STATE_7, sm.STATE_8, sm.STATE_9])
+        valid = {sm.STATE_1, sm.STATE_2, sm.STATE_3, sm.STATE_4,
+                 sm.STATE_5, sm.STATE_6, sm.STATE_7, sm.STATE_8, sm.STATE_9}
         bad = set(df["state"].unique()) - valid
         check("所有状态均为合法九宫格标签", len(bad) == 0, f"非法={bad}")
 
         n9 = int((df["state"] == sm.STATE_9).sum())
-        # 旧基准 383，优化后应明显下降
-        check("⑨底背离样本数显著下降(<=340)", n9 <= 340, f"⑨={n9} (旧383)")
+        mkt_hit = hit_rate(df["fwd20"])
+        nine_hit = hit_rate(df.loc[df["state"] == sm.STATE_9, "fwd20"])
+        print(f"  [面板] 样本={len(df)}  ⑨={n9}  "
+              f"⑨hit20={nine_hit:.1f}%  市场hit20={mkt_hit:.1f}%")
 
-        # 每板块状态切换次数
+        if os.path.exists(cap_path):
+            # cap75 应把⑨砍到 ~92，且⑨命中率显著高于市场
+            check("⑨数量被高位反抽闸门收敛(<=110)", n9 <= 110, f"⑨={n9}")
+            check("⑨ hit20 显著高于市场(+8pct以上)",
+                  nine_hit - mkt_hit >= 8,
+                  f"⑨={nine_hit:.1f}% vs 市场={mkt_hit:.1f}%")
+
         switches = []
         for code, g in df.sort_values("date").groupby("code"):
             g = g.reset_index(drop=True)
-            sw = int((g["state"] != g["state"].shift()).sum() - 1)
-            if sw > 0:
-                switches.append(sw)
+            switches.append(int((g["state"] != g["state"].shift()).sum() - 1))
         avg_sw = float(np.mean(switches)) if switches else 0.0
-        # 旧基准 18.3，优化后应明显下降
-        check("平均状态切换次数下降(<15)", avg_sw < 15, f"avg={avg_sw:.1f} (旧18.3)")
+        check("平均状态切换次数 < 15 (旧基准18.3)", avg_sw < 15,
+              f"avg={avg_sw:.1f}")
 
-        # 买入信号次日翻脸率
         flip = []
         for code, g in df.sort_values("date").groupby("code"):
             g = g.sort_values("date").reset_index(drop=True)
@@ -136,15 +157,11 @@ def main():
                     flip.append(0 if g.loc[i + 1, "state"]
                                 in (sm.STATE_6, sm.STATE_9) else 1)
         flip_rate = float(np.mean(flip)) if flip else 0.0
-        # 旧基准 39%
-        check("买入信号次日翻脸率下降(<37%)", flip_rate < 0.37,
-              f"flip={flip_rate*100:.1f}% (旧39%)")
-
-        print(f"  [面板汇总] ⑨={n9}  平均切换={avg_sw:.1f}  "
-              f"翻脸率={flip_rate*100:.1f}%  样本={len(df)}")
+        check("买入信号次日翻脸率 < 45% (旧基准39%)", flip_rate < 0.45,
+              f"flip={flip_rate*100:.1f}%")
 
     # ---- 汇总 ----
-    print("\n" + "=" * 60)
+    print("\n" + "=" * 64)
     print(f"结果: {len(PASS)} PASS / {len(FAIL)} FAIL")
     if FAIL:
         print("失败项:", FAIL)

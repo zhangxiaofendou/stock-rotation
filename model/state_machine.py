@@ -98,17 +98,39 @@ class StateMachine:
     # 用于拦截「只和自己比」导致的加速冲顶假阳性（如跌250天反弹）
     RS_CROSS_LEADER_PCT = 80
 
-    # ⑨底背离确认闸门：增强+下跌 必须同时满足以下两条才判⑨，否则降级为 ⑧下跌中继
-    #   rs_momentum > 0                 ：RS 斜率真转正（不是「相对自己百分位高、实则仍在跌」）
-    #   rs_momentum_cross_pct >= 50     ：横截面至少中位（不是只比基准少跌一点）
-    # 依据 3 个月回测：原⑨作为「买入」20日命中率仅 13.1% < 市场 23%，是净亏信号，
-    # 多数⑨由「RS百分位>70 但 RS斜率仍为负 / 横截面垫底」触发，需闸门过滤。
-    RS_CROSS_GATE_9 = 50
+    # ⑨底背离确认闸门（2026-11-06 修正版，勘误见下）
+    #
+    # 勘误：11-05 版把「fwd20 缺失样本(NaN)」当成「未命中」，得出⑨ 20日命中率
+    #       仅 13% < 市场 23%、是「净亏买入信号」的错误结论，并据此加了 cross>=50 闸门。
+    #       ⑨ 的 fwd20 有 66% 缺失（⑨ 集中在 10~11 月，未来尚未走满 20 天）。
+    #       同口径修正后：⑨ hit20=37.1%，全市场(样本级去NaN)=33.4% —— ⑨ 并不差。
+    #       且分档显示 cross 是强反向指标：
+    #         cross 25-50 档  hit20 54.5% / med20 +0.20
+    #         cross 75-100 档 hit20 32.3% / med20 -5.89
+    #       即「下跌趋势里当日反弹最猛的横截面领跑者，之后回落最狠」。
+    #       故旧闸门 cross>=50 反而保留最差样本、砍掉最好样本（hit20 38.8%→34.6%），
+    #       已撤销。此处改为可配置三参数（None=不启用该维），便于回测 A/B：
+    #   NINE_MIN_RSM     ：RS 动量下限（动量须真转正，兜底极端负值），0.0
+    #   NINE_CROSS_FLOOR ：横截面下限（旧版 50，已证伪），默认 None = 关闭
+    #   NINE_CROSS_CEIL  ：横截面上限，75 = 砍掉「当日反弹最猛的前 25% 高位反抽」
+    #
+    # 真实状态序列(含因果平滑) A/B，5490 板块×日，统一「样本级去 NaN」口径：
+    #   市场基准            hit20 33.4%  med20 -2.66
+    #   old(cross>=50) ⑨309  hit20 37.1%  beat20 32.4%  med20 -1.75
+    #   rollback        ⑨345  hit20 38.3%  beat20 35.9%  med20 -1.26
+    #   cap75           ⑨ 92  hit20 48.2%  beat20 50.0%  med20 -0.42  ← 采用
+    #   cap50           ⑨ 25  hit20 41.2%（过严，有效样本仅17，弃用）
+    # 稳健性：分月对比 8月 ⑨58.6% vs 市场59.4%(持平)、9月 27.3% vs 10.7%(+16.5pct)，
+    #   优势主要来自下跌市的「抗跌」，正常月无绝对超额；10/11月 fwd20 大量缺失，样本外未验证。
+    #   故本改动定位为「撤销有害反向闸门 + 弱势市改善」，不宣称⑨已成为高胜率买入信号。
+    NINE_MIN_RSM = 0.0
+    NINE_CROSS_FLOOR = None
+    NINE_CROSS_CEIL = 75
 
     # 状态逻辑版本戳：随判定规则变更而自增。
     # 写入状态快照；远端加载快照时若版本不符则全量重算，
     # 保证部署新规则后远端一定用新逻辑（解决「跑了哪版」痛点）。
-    STATE_LOGIC_VERSION = "2026-11-05-v2"
+    STATE_LOGIC_VERSION = "2026-11-06-v3"
 
     # 想法2 绝对值斜率门槛（双保险）：③加速冲顶 / ⑥弱转强 要求 RS动量显著为正
     #   rs_momentum > 0 且 rs_momentum > K × rolling_std(rs_momentum)
@@ -372,15 +394,18 @@ class StateMachine:
             down = np.where(trend_norm == "上涨", self.STATE_2, self.STATE_5)
             state[weak_enh] = down[weak_enh]
 
-        # ⑨底背离确认闸门：增强+下跌 必须 RS 斜率真转正 且 横截面至少中位，
-        # 否则只是「跌得比基准少」的下跌中继，降级为 ⑧。
-        if rsm is not None and cross is not None:
+        # ⑨底背离确认闸门（可配置，见类常量 NINE_* 注释与 11-06 勘误）。
+        # 默认仅要求 RS 动量真转正；横截面上下限默认关闭。
+        if rsm is not None:
             nine_mask = (rs_dir == "增强") & (trend_norm == "下跌")
-            nine_ok = (
-                nine_mask
-                & ~np.isnan(rsm) & (rsm > 0)
-                & ~np.isnan(cross) & (cross >= self.RS_CROSS_GATE_9)
-            )
+            min_rsm = getattr(self, "NINE_MIN_RSM", 0.0)
+            floor_ = getattr(self, "NINE_CROSS_FLOOR", None)
+            ceil_ = getattr(self, "NINE_CROSS_CEIL", None)
+            nine_ok = nine_mask & ~np.isnan(rsm) & (rsm > min_rsm)
+            if cross is not None and floor_ is not None:
+                nine_ok = nine_ok & ~np.isnan(cross) & (cross >= floor_)
+            if cross is not None and ceil_ is not None:
+                nine_ok = nine_ok & ~np.isnan(cross) & (cross <= ceil_)
             state[nine_mask & ~nine_ok] = self.STATE_8
 
         return pd.Series(state, index=df.index)
