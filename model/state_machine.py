@@ -127,10 +127,12 @@ class StateMachine:
     NINE_CROSS_FLOOR = None
     NINE_CROSS_CEIL = 75
 
-    # 状态逻辑版本戳：随判定规则变更而自增。
+    # 状态逻辑版本戳：随「判定规则」或「输出 schema」变更而自增。
     # 写入状态快照；远端加载快照时若版本不符则全量重算，
-    # 保证部署新规则后远端一定用新逻辑（解决「跑了哪版」痛点）。
-    STATE_LOGIC_VERSION = "2026-11-06-v3"
+    # 保证部署后远端一定用新逻辑/新列（解决「跑了哪版」痛点）。
+    # v4 (2026-11-06): 仅新增只读展示列 raw_state / pending_days 供「双轨机会点」使用，
+    #   判定规则、⑨闸门、平滑窗口完全未变；升版是为了让缺列的旧快照强制重算。
+    STATE_LOGIC_VERSION = "2026-11-06-v4"
 
     # 想法2 绝对值斜率门槛（双保险）：③加速冲顶 / ⑥弱转强 要求 RS动量显著为正
     #   rs_momentum > 0 且 rs_momentum > K × rolling_std(rs_momentum)
@@ -573,6 +575,10 @@ class StateMachine:
         # 向量化状态判断（替代慢速的 iterrows 循环）
         merged["state"] = self._determine_states_vectorized(merged)
 
+        # 保留平滑前的原始状态（**只读展示用**，供「待确认机会」双轨分层）
+        # 注意：不参与任何判定、评分、advisor 逻辑，仅作为一列输出。
+        merged["raw_state"] = merged["state"].copy()
+
         # 因果模态平滑（窗口3）：抑制单日抖动，等效最短持续期
         merged["state"] = self._smooth_states(merged["state"], window=3)
 
@@ -580,7 +586,7 @@ class StateMachine:
         merged = merged.dropna(subset=["rs_momentum_percentile"])
 
         logger.info(f"板块 {sector_code} 状态序列计算完成, 共 {len(merged)} 条")
-        out_cols = ["date", "trend", "rs_momentum_percentile", "state"]
+        out_cols = ["date", "trend", "rs_momentum_percentile", "state", "raw_state"]
         if "rs_percentile" in merged.columns:
             out_cols.insert(2, "rs_percentile")
         if "rs_momentum" in merged.columns:
@@ -636,6 +642,10 @@ class StateMachine:
                             version_ok = str(lv.iloc[0]) == str(self.STATE_LOGIC_VERSION)
                         except Exception:
                             version_ok = False
+                    # 双保险：即便版本戳碰巧一致，缺展示列也要重算，
+                    # 否则看板「待确认机会」区会永远空白。
+                    cols_ok = ("raw_state" in cached.columns
+                               and "pending_days" in cached.columns)
                     if is_snapshot_stale(snapshot_path, rs_dir):
                         logger.warning(
                             f"快照过期(底层RS已更新)，丢弃并全量重算")
@@ -643,6 +653,9 @@ class StateMachine:
                         logger.warning(
                             f"快照逻辑版本不符(快照={lv}, 当前={self.STATE_LOGIC_VERSION})，"
                             f"丢弃并全量重算")
+                    elif not cols_ok:
+                        logger.warning(
+                            "快照缺少 raw_state/pending_days 展示列，丢弃并全量重算")
                     else:
                         snap_date = str(pd.to_datetime(cached["date"]).max().date())
                         logger.info(f"从快照缓存加载板块状态, {len(cached)} 个板块, "
@@ -710,10 +723,29 @@ class StateMachine:
                 rs_percentile = row.get("rs_percentile") if "rs_percentile" in row.index else None
                 rs_cross = row.get("rs_momentum_cross_pct") if "rs_momentum_cross_pct" in row.index else None
 
+                # 双轨「确认进度」：从目标日往前数，连续多少天
+                # 「原始状态已进买入区、但平滑尚未确认」。
+                # 历史窗口严格截断到目标日为止，绝不使用未来数据（因果）。
+                pending_days = 0
+                if "raw_state" in state_series.columns:
+                    buy_states = {self.STATE_6, self.STATE_9}
+                    if date is not None:
+                        hist = state_series[
+                            state_series["date"] <= pd.to_datetime(date)].tail(10)
+                    else:
+                        hist = state_series.tail(10)
+                    for _, h in hist.iloc[::-1].iterrows():
+                        if h["raw_state"] in buy_states and h["state"] not in buy_states:
+                            pending_days += 1
+                        else:
+                            break
+
                 results.append({
                     "sector_code": code,
                     "sector_name": sector_name,
                     "state": row["state"],
+                    "raw_state": row.get("raw_state"),  # 只读展示列，不参与判定
+                    "pending_days": pending_days,
                     "trend": row["trend"],
                     "rs_percentile": rs_percentile if rs_percentile is not None and not np.isnan(rs_percentile) else None,
                     "rs_momentum_percentile": row["rs_momentum_percentile"],

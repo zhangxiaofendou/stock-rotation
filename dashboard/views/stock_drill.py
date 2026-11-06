@@ -22,6 +22,7 @@ from config.sector_map import SW_LEVEL2_MAP, get_sector_name
 from config.logger import get_logger
 from model.state_machine import StateMachine
 from model.transition import TransitionRules
+from model.opportunity import split_opportunities, pending_label, CONVERSION_HINT
 from ai.multi_factor import rank_stocks
 from dashboard.components.drill_pickers import (
     load_all_sector_states,
@@ -1446,10 +1447,11 @@ def _render_same_state_sectors(current_state: str, current_code: str):
     st.markdown("---")
     st.markdown("#### 📡 信号快速扫描")
 
-    buy_states = {"⑨底背离", "⑥弱转强"}
     sell_states = {"①领涨减速", "④强转弱", "⑦持续杀跌"}
 
-    buy_sectors = all_states[all_states["state"].isin(buy_states)].copy()
+    # 双轨分层：正式信号（平滑确认）与待确认机会（原始状态已进买入区、平滑未确认）
+    # 由同一纯函数产出，保证两轨互斥、绝不合并成一个「买入信号」列表。
+    buy_sectors, pending_sectors = split_opportunities(all_states)
     sell_sectors = all_states[all_states["state"].isin(sell_states)].copy()
 
     col_a, col_b = st.columns(2)
@@ -1474,6 +1476,27 @@ def _render_same_state_sectors(current_state: str, current_code: str):
                 st.caption(f"• {r.get('sector_name', '')} ({r.get('sector_code', '')}) — {r.get('state', '')}")
         else:
             st.caption("暂无卖出信号")
+
+    # —— 待确认机会：独立分区，绝不与上方正式信号合并 ——
+    st.markdown("---")
+    st.markdown(
+        f'<span style="color:#E65100;font-weight:bold;">⏳ 待确认机会</span> ({len(pending_sectors)} 个)',
+        unsafe_allow_html=True,
+    )
+    st.caption(
+        "这些板块的**原始状态**已进入买入区，但平滑确认还没跟上。"
+        "此区独立于上方「买入信号」，仅供观察，不参与任何判定或评分。"
+    )
+    if not pending_sectors.empty:
+        for _, r in pending_sectors.head(12).iterrows():
+            st.caption(
+                f"• {r.get('sector_name', '')} ({r.get('sector_code', '')}) "
+                f"— 原始 {r.get('raw_state', '')} → 当前 {r.get('state', '')}"
+                f" ｜ {pending_label(r.get('pending_days', 0))}"
+            )
+        st.caption(CONVERSION_HINT)
+    else:
+        st.caption("当前无待确认机会（若状态快照是旧版，下次数据刷新会强制重算）")
 
 
 def _render_state_tab(sector_code: str, sector_name: str):

@@ -1,6 +1,8 @@
 """九宫格优化自检验证（防假绿）。
 
-覆盖的规则版本：STATE_LOGIC_VERSION = "2026-11-06-v3"
+覆盖的规则版本：STATE_LOGIC_VERSION = "2026-11-06-v4"
+  （v4 仅新增只读展示列 raw_state / pending_days，判定规则/闸门/平滑未变；
+   每次升版需同步更新本文件的版本断言，这正是版本戳自检的意义。）
   ① ⑨底背离闸门（v3 修正）：撤销 cross>=50 下限，改为 cross<=75 上限
   ② 状态因果模态平滑（降抖，窗口 3）
   ③ 趋势「上涨」加 MA20 斜率确认（末端追高防护）
@@ -97,8 +99,8 @@ def main():
 
     # ---- 3. 版本戳 ----
     print("\n[3] 状态逻辑版本戳")
-    check("STATE_LOGIC_VERSION == 2026-11-06-v3",
-          getattr(sm, "STATE_LOGIC_VERSION", None) == "2026-11-06-v3",
+    check("STATE_LOGIC_VERSION == 2026-11-06-v4",
+          getattr(sm, "STATE_LOGIC_VERSION", None) == "2026-11-06-v4",
           f"v={getattr(sm, 'STATE_LOGIC_VERSION', None)}")
 
     # ---- 4. 回测口径守护（防假绿：NaN 不得当作未命中）----
