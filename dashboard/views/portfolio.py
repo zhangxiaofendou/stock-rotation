@@ -565,8 +565,10 @@ def _render_positions(service: PortfolioHoldings):
         },
     )
     st.caption(
-        "「所属行业」是东财口径（用于 881xxx 板块状态机）；「申万行业」是独立的只读展示，"
-        "来自随仓库发布的申万一级/二级快照（成分截至 2021-12-13），新股/B股/ETF 可能显示「—」。"
+        "「所属行业」是东财口径（用于 881xxx 板块状态机）；「申万行业」是独立的只读展示。"
+        "无标记 = 申万官方分类（成分截至 2021-12-13）；带「≈」= 北交所/B股/新股等未收录标的，"
+        "由东财行业名推算，非申万官方分类（5 折验证：一级 98.7%、二级 97.8%，低置信二级不显示）；"
+        "ETF 等无行业分类的显示「—」。"
     )
     with st.expander("✏️ 修改标的元数据（不新增交易）", expanded=False):
         edit_code = st.selectbox("选择标的", positions["security_code"].astype(str).tolist(), format_func=lambda c: f"{c} ｜ {positions.loc[positions['security_code'].astype(str) == c, 'security_name'].iloc[0]}")

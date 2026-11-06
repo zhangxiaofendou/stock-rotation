@@ -25,10 +25,12 @@ _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EM_JSON = os.path.join(_ROOT, "config", "stock_industry_em.json")
 EM_TO_SW = os.path.join(_ROOT, "config", "em_to_sw.json")
 SW_JSON = os.path.join(_ROOT, "config", "stock_industry_sw.json")
+SW_FALLBACK_JSON = os.path.join(_ROOT, "config", "em_to_sw_industry.json")
 
 _em_cache: dict = None
 _sw_bridge: dict = None
 _sw_cache: dict = None
+_sw_fallback_cache: dict = None
 
 
 def _load_em() -> dict:
@@ -134,14 +136,38 @@ def _load_sw() -> dict:
     return _sw_cache
 
 
+def _load_sw_fallback() -> tuple:
+    """惰性加载「东财行业名 -> 申万」兜底映射，返回 (表, 置信度阈值)。
+
+    表由 data/build_sw_fallback.py 用已命中 5221 只的真实共现关系统计生成，
+    **不是人工猜名字**。文件缺失时退化为 ({}, 0.8)，不阻断页面。
+    """
+    global _sw_fallback_cache
+    if _sw_fallback_cache is None:
+        try:
+            with open(SW_FALLBACK_JSON, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            meta = raw.get("_meta", {}) or {}
+            th = float(meta.get("conf_threshold", 0.8))
+            table = {str(k): v for k, v in raw.items()
+                     if not str(k).startswith("_")}
+            _sw_fallback_cache = (table, th)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("加载申万兜底映射失败: %s", e)
+            _sw_fallback_cache = ({}, 0.8)
+    return _sw_fallback_cache
+
+
 def resolve_sw_industry(code: str):
     """只读查表：返回申万行业 dict 或 None。
 
-    返回 {"l1": 一级名, "l1c": "801xxx", "l2": 二级名, "l2c": "801xxx"}。
-    未收录（2021 年后新股、B 股、ETF、异常代码）返回 None。
+    优先返回申万官方成分快照（inferred=False）；未收录的标的走兜底：
+    用其东财行业名在共现映射表中推算（inferred=True），只给置信度达标的维度。
+
+    返回 {"l1","l1c","l2","l2c","inferred", ...}；完全无法判定返回 None。
+    **推算值绝不冒充官方分类**，页面由 format_sw_industry() 加「≈」标记。
 
     **不联网、不写库、不触碰 sector_code**——sector_code 始终为同花顺 881xxx。
-    数据由 data/build_stock_industry_sw.py 本地生成后随仓库发布，云端零网络依赖。
     """
     c = str(code or "").strip()
     if not c:
@@ -150,15 +176,45 @@ def resolve_sw_industry(code: str):
     if not c.isdigit():
         return None
     c = c.zfill(6)
-    return _load_sw().get(c)
+
+    official = _load_sw().get(c)
+    if official:
+        out = dict(official)
+        out["inferred"] = False
+        return out
+
+    # 兜底：东财行业名 -> 申万（共现众数 + 置信度闸门）
+    ename = _load_em().get(c)
+    if not ename:
+        return None
+    table, th = _load_sw_fallback()
+    fb = table.get(str(ename).strip())
+    if not fb:
+        return None
+    l1 = fb.get("l1") if float(fb.get("c1") or 0) >= th else None
+    l2 = fb.get("l2") if float(fb.get("c2") or 0) >= th else None
+    if not l1 and not l2:
+        return None
+    return {
+        "l1": l1, "l1c": fb.get("l1c") if l1 else None,
+        "l2": l2, "l2c": fb.get("l2c") if l2 else None,
+        "inferred": True, "c1": fb.get("c1"), "c2": fb.get("c2"),
+        "via": str(ename),
+    }
 
 
 def format_sw_industry(code: str) -> str:
-    """持仓页展示用：'传媒 / 游戏Ⅱ'；未收录统一显示 '—'。"""
+    """持仓页展示用。
+
+    官方分类：'传媒 / 游戏Ⅱ'
+    推算分类：'≈汽车 / 汽车零部件'（低置信二级时只给 '≈家用电器'）
+    完全无法判定：'—'
+    """
     r = resolve_sw_industry(code)
     if not r:
         return "—"
     l1, l2 = r.get("l1"), r.get("l2")
-    if l1 and l2:
-        return f"{l1} / {l2}"
-    return l1 or l2 or "—"
+    text = f"{l1} / {l2}" if (l1 and l2) else (l1 or l2 or "—")
+    if text == "—":
+        return text
+    return ("≈" + text) if r.get("inferred") else text
