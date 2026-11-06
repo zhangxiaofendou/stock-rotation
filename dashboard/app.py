@@ -720,6 +720,10 @@ def main():
             default="持仓管理",
         )
 
+        # 九宫格状态口径（全局唯一切换器，所有页面共用同一 session_state）
+        from dashboard.components.grid_version import render_grid_version_picker
+        render_grid_version_picker()
+
         # 退出登录
         logout_control()
 

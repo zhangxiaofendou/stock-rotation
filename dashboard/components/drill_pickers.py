@@ -20,6 +20,9 @@ import streamlit as st
 import pandas as pd
 import numpy as np
 import sys
+
+from dashboard.components.grid_version import use_raw_version, state_column
+from model.opportunity import build_state_list_text
 import os
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
@@ -170,39 +173,67 @@ def detect_state_transitions(all_states_df, days_back=5, latest_only=False):
 # ============================================================
 # 可视化组件
 # ============================================================
-def render_state_grid_visual(all_states_df, highlight_state=None):
-    """渲染 3×3 九宫格可视化（含各状态板块数统计）"""
-    grid_states = GRID_LAYOUT
+def render_state_grid_visual(all_states_df, highlight_state=None, use_raw=None):
+    """渲染 3×3 九宫格可视化。
 
-    state_counts = {}
-    if all_states_df is not None and not all_states_df.empty:
-        counts = all_states_df["state"].value_counts()
-        for s, c in counts.items():
-            state_counts[s] = c
+    - 双版本：use_raw=None 时跟随全局 grid_version（默认「已确认」）；
+      显式传 True/False 可覆盖，供历史页/自检使用。
+    - hover：每个格子的 ``title`` 属性带上该状态下的板块名单。
+    - 差异角标：右上角数字 = 另一版相对当前版的板块数差；灰字是另一版计数。
+    - 缺 raw_state 列（旧快照）时自动降级为单版本，不显示差异。
+    """
+    grid_states = GRID_LAYOUT
+    df = all_states_df
+    if use_raw is None:
+        use_raw = use_raw_version()
+    col = "raw_state" if (use_raw and df is not None
+                          and "raw_state" in df.columns) else "state"
+    other_col = "state" if col == "raw_state" else "raw_state"
+    has_other = (df is not None and other_col in df.columns)
+
+    state_counts, other_counts, names_map = {}, {}, {}
+    if df is not None and not df.empty:
+        state_counts = df[col].value_counts().to_dict()
+        if has_other:
+            other_counts = df[other_col].value_counts().to_dict()
+        name_field = "sector_name" if "sector_name" in df.columns else "sector_code"
+        for st_name, grp in df.groupby(col):
+            names_map[st_name] = grp[name_field].astype(str).tolist()
+
+    label = "原始 · 未防抖（观察版）" if col == "raw_state" else "已确认（平滑后）"
+    st.caption(
+        f"当前口径：{label} ｜ 悬浮格子可看板块列表"
+        + (" ｜ 右上角为另一版相对本版的差" if has_other else "")
+    )
 
     rows_html = ""
     for row in grid_states:
         cells = ""
         for state in row:
             bg, text_color = STATE_COLORS.get(state, ("#ECEFF1", "#546E7A"))
-            count = state_counts.get(state, 0)
+            count = int(state_counts.get(state, 0))
+            other = int(other_counts.get(state, 0)) if has_other else count
+            delta = other - count
+            title = build_state_list_text(names_map.get(state, []), line_break="\n")
+            sup = (f'<sup style="color:#BA7517;font-size:11px;">{delta:+d}</sup>'
+                   if delta else "")
+            other_label = "已确认" if col == "raw_state" else "原始"
+            sub = f"{count} 个板块"
+            if has_other:
+                sub += f"<br><small>{other_label} {other}</small>"
+            prefix = "📍 " if state == highlight_state else ""
 
             if state == highlight_state:
-                cells += (
-                    f'<td style="background:{bg};color:{text_color};padding:16px 12px;'
-                    f'text-align:center;font-size:14px;font-weight:bold;'
-                    f'border:3px solid #FF6F00;border-radius:6px;">'
-                    f'📍 {state}<br><small>{count} 个板块</small>'
-                    f'</td>'
-                )
+                style = (f"background:{bg};color:{text_color};padding:16px 12px;"
+                         f"text-align:center;font-size:14px;font-weight:bold;"
+                         f"border:3px solid #FF6F00;border-radius:6px;")
             else:
                 opacity = "0.5" if count == 0 else "0.8"
-                cells += (
-                    f'<td style="background:{bg};color:{text_color};padding:12px 10px;'
-                    f'text-align:center;font-size:13px;opacity:{opacity};border-radius:4px;">'
-                    f'{state}<br><small>{count} 个板块</small>'
-                    f'</td>'
-                )
+                style = (f"background:{bg};color:{text_color};padding:12px 10px;"
+                         f"text-align:center;font-size:13px;opacity:{opacity};"
+                         f"border-radius:4px;")
+            cells += (f'<td title="{title}" style="{style}">'
+                      f'{prefix}{state}{sup}<br><small>{sub}</small></td>')
         rows_html += f"<tr>{cells}</tr>"
 
     table_html = (
@@ -238,7 +269,9 @@ def render_state_picker(all_states_df, key="state_picker"):
             st.metric("全部板块", f"{len(all_states_df)} 个")
         return None, None
 
-    matching_df = all_states_df[all_states_df["state"] == selected_state].copy()
+    # 筛选列必须跟随九宫格当前显示的版本，否则会出现「看着原始版、筛出已确认版」的矛盾
+    col = state_column(all_states_df)
+    matching_df = all_states_df[all_states_df[col] == selected_state].copy()
 
     with col2:
         st.metric("符合条件的板块", f"{len(matching_df)} 个")

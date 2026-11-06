@@ -19,6 +19,7 @@ from model.state_machine import StateMachine
 from model.circuit_breaker import CircuitBreaker
 from config.sector_map import SECTOR_GROUPS, get_sector_name
 from dashboard.components.data_source_badge import render_src_badge
+from dashboard.components.grid_version import use_raw_version, version_label
 
 # 状态颜色
 STATE_COLORS = {
@@ -91,8 +92,8 @@ def get_circuit_breaker():
 
 
 @st.cache_data(ttl=86400)
-def load_market_data():
-    """加载市场数据（1小时缓存）"""
+def load_market_data(use_raw: bool = False):
+    """加载市场数据（按九宫格口径分缓存，切换版本不会被旧缓存挡住）"""
     sm = get_state_machine()
     cb = get_circuit_breaker()
     parquet_store, _ = get_stores()
@@ -103,8 +104,8 @@ def load_market_data():
     # 所有板块状态
     state_df = sm.calc_all_sectors_state()
 
-    # 状态分布
-    state_dist = sm.get_state_distribution()
+    # 状态分布（跟随全局九宫格口径）
+    state_dist = sm.get_state_distribution(use_raw=use_raw)
 
     # 计算当日涨跌分布（基于 parquet index_hist 最新日涨跌幅，而非均线趋势）
     # breadth_lists 同时留存每个分类下的板块明细，供柱状图鼠标悬浮展示。
@@ -298,7 +299,7 @@ def _render_market_overview():
     import plotly.graph_objects as go  # 懒加载:plotly ~10MB,仅在使用此函数时加载
     import plotly.express as px        # 懒加载:饼图 px.pie 用,必须在本函数作用域内导入
     with st.spinner("加载市场数据..."):
-        _loaded = load_market_data()
+        _loaded = load_market_data(use_raw=use_raw_version())
     # 兼容旧版 7 元组返回值（历史单测/缓存仍可能给 7 项）
     if len(_loaded) >= 8:
         (market_status, state_df, state_dist, up_count, down_count,
@@ -401,6 +402,10 @@ def _render_market_overview():
     # ================================================================
     st.subheader("九宫格状态分布")
     render_src_badge("derived", base=["ths_kline"])
+    st.caption(
+        f"当前口径：{version_label()} ｜ 左侧栏可切换「已确认 / 原始·未防抖」；悬浮柱形或扇区可看板块列表。"
+        " 注：买入/卖出信号统计始终按已确认口径（正式信号不随观察版变化）。"
+    )
 
     if state_dist:
         # 准备分布数据
@@ -429,6 +434,11 @@ def _render_market_overview():
             marker_color=dist_df["color"],
             text=dist_df["count"],
             textposition="auto",
+            customdata=[[s] for s in dist_df["sectors"]],
+            hovertemplate=(
+                "<b>%{x}</b><br>板块数：%{y}<br>%{customdata[0]}"
+                "<extra></extra>"
+            ),
         ))
         fig_dist.update_layout(
             height=350,

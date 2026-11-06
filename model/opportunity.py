@@ -58,3 +58,31 @@ def pending_label(days) -> str:
     except (TypeError, ValueError):
         d = 0
     return f"待确认 · 已等待 {d} 天" if d > 0 else "待确认 · 今日刚进入"
+
+
+def _html_escape(text) -> str:
+    return (str(text)
+            .replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            .replace('"', "&quot;").replace("'", "&#39;"))
+
+
+def build_state_list_text(names, per_line: int = 6, line_break: str = "<br>",
+                          max_items: int = 60) -> str:
+    """把名称列表拼成 hover 用的文本（每行 per_line 个，避免 tooltip 过宽）。
+
+    - Plotly hover 用 line_break="<br>"；HTML ``title`` 属性用 line_break="\\n"。
+    - 名称统一 HTML 转义，防止特殊字符破坏 tooltip 或 HTML 属性。
+    - 超出 max_items 时截断并标注总数，避免 90 个板块的长列表撑爆 tooltip。
+    - 纯函数、无 UI 依赖，便于自检。
+    """
+    items = [n for n in (names or []) if n is not None and str(n).strip()]
+    if not items:
+        return "—"
+    shown = items[:max_items]
+    safe = [_html_escape(n) for n in shown]
+    lines = ["、".join(safe[i:i + per_line])
+             for i in range(0, len(safe), per_line)]
+    out = line_break.join(lines)
+    if len(items) > max_items:
+        out += f"{line_break}…等共 {len(items)} 个"
+    return out

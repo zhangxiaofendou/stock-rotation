@@ -781,26 +781,31 @@ class StateMachine:
     # ============================================================
     # 状态分布统计
     # ============================================================
-    def get_state_distribution(self, date: str = None) -> Dict[str, List[str]]:
+    def get_state_distribution(self, date: str = None,
+                               use_raw: bool = False) -> Dict[str, List[str]]:
         """
         获取某日所有板块的状态分布
 
         参数:
             date: 目标日期，None表示最新
+            use_raw: True 时按「原始·未防抖」状态(raw_state)统计（观察版，仅供对照）；
+                     False（默认）按平滑确认后的正式状态(state)统计。
+                     缺 raw_state 列时自动降级回 state。
 
         返回:
             dict: {状态: [板块代码列表]}
         """
-        logger.info(f"获取状态分布, date={date or '最新'}")
+        logger.info(f"获取状态分布, date={date or '最新'}, use_raw={use_raw}")
 
         state_df = self.calc_all_sectors_state(date=date)
         if state_df is None or state_df.empty:
             logger.warning("无法获取板块状态")
             return {}
 
+        col = "raw_state" if (use_raw and "raw_state" in state_df.columns) else "state"
         distribution = {}
         for _, row in state_df.iterrows():
-            state = row["state"]
+            state = row[col]
             code = row["sector_code"]
             if state not in distribution:
                 distribution[state] = []

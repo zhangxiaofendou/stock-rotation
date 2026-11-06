@@ -35,6 +35,7 @@ from dashboard.components.drill_pickers import (
     render_state_grid_visual as _render_state_grid_visual,
 )
 from dashboard.components.data_source_badge import render_src_badge
+from dashboard.components.grid_version import state_column
 
 logger = get_logger(__name__)
 
@@ -1288,44 +1289,22 @@ _ACTION_COLORS = {
 }
 
 
-def _render_state_grid(current_state: str):
-    """渲染九宫格状态可视化 — 3×3 网格，高亮当前板块所在格"""
+def _render_state_grid(current_state: str, all_states_df=None):
+    """渲染九宫格状态可视化 — 高亮当前板块所在格。
+
+    复用共享组件 render_state_grid_visual，自动获得：
+    双版本切换、悬浮显示板块列表、两版差异角标。
+    """
     st.markdown("#### 🎯 板块所属九宫格状态")
-
-    # 构建 HTML 表格
-    rows_html = ""
-    for row in _GRID_LAYOUT:
-        cells = ""
-        for state in row:
-            bg, text_color = _STATE_COLORS.get(state, ("#ECEFF1", "#546E7A"))
-            if state == current_state:
-                # 高亮当前状态：加粗边框 + 标记
-                cells += (
-                    f'<td style="background:{bg};color:{text_color};padding:16px 12px;'
-                    f'text-align:center;font-size:14px;font-weight:bold;'
-                    f'border:3px solid #FF6F00;border-radius:6px;">'
-                    f'📍 {state}'
-                    f'</td>'
-                )
-            else:
-                cells += (
-                    f'<td style="background:{bg};color:{text_color};padding:12px 10px;'
-                    f'text-align:center;font-size:13px;opacity:0.7;border-radius:4px;">'
-                    f'{state}'
-                    f'</td>'
-                )
-        rows_html += f"<tr>{cells}</tr>"
-
-    table_html = (
-        f'<table style="width:100%;border-collapse:separate;border-spacing:6px;">'
-        f'{rows_html}'
-        f'</table>'
-        f'<div style="margin-top:8px;display:flex;justify-content:space-around;font-size:12px;color:#888;">'
-        f'<span>← 左: RS减弱 | 右: RS增强 →</span>'
-        f'<span>↑ 上: 价格上涨 | 下: 价格下跌 ↓</span>'
-        f'</div>'
+    _render_state_grid_visual(all_states_df, highlight_state=current_state)
+    st.markdown(
+        '<div style="margin-top:8px;display:flex;justify-content:space-around;'
+        'font-size:12px;color:#888;">'
+        '<span>← 左: RS减弱 | 右: RS增强 →</span>'
+        '<span>↑ 上: 价格上涨 | 下: 价格下跌 ↓</span>'
+        '</div>',
+        unsafe_allow_html=True,
     )
-    st.markdown(table_html, unsafe_allow_html=True)
 
 
 def _render_state_transitions(sector_code: str, sector_name: str):
@@ -1406,7 +1385,7 @@ def _render_same_state_sectors(current_state: str, current_code: str):
     st.markdown("#### 🌐 其他板块状态总览")
 
     # 同状态板块
-    same_state = all_states[all_states["state"] == current_state].copy()
+    same_state = all_states[all_states[state_column(all_states)] == current_state].copy()
     same_state = same_state[same_state["sector_code"] != current_code]
 
     col1, col2 = st.columns(2)
@@ -1510,14 +1489,14 @@ def _render_state_tab(sector_code: str, sector_name: str):
     if all_states is not None and not all_states.empty:
         match = all_states[all_states["sector_code"] == sector_code]
         if not match.empty:
-            current_state = match.iloc[0]["state"]
+            current_state = match.iloc[0][state_column(all_states)]
 
     if current_state is None:
         st.warning("无法获取该板块当前九宫格状态，请先运行数据更新")
         return
 
     # 1. 九宫格可视化
-    _render_state_grid(current_state)
+    _render_state_grid(current_state, all_states)
 
     st.markdown("---")
 

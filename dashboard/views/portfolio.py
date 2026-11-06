@@ -28,6 +28,8 @@ from portfolio.trade_import import parse_trades, trades_to_records, trade_dedup_
 from dashboard.components.data_source_badge import render_src_badge
 from dashboard.components.state_grid import STATE_COLORS
 from dashboard.components.version_indicator import render_version_indicator
+from dashboard.components.grid_version import use_raw_version, version_label
+from model.opportunity import build_state_list_text
 
 
 @st.cache_resource
@@ -189,7 +191,8 @@ def _build_position_analysis(positions: pd.DataFrame, quotes: pd.DataFrame, stat
         for row in states.to_dict("records"):
             code = str(row.get("sector_code") or "")
             name = str(row.get("sector_name") or "")
-            payload = {"state": row.get("state"), "trend": row.get("trend"), "date": str(row.get("date", ""))[:10]}
+            payload = {"state": row.get("state"), "raw_state": row.get("raw_state"),
+                       "trend": row.get("trend"), "date": str(row.get("date", ""))[:10]}
             if code:
                 state_map["code:" + code] = payload
             if name:
@@ -230,6 +233,7 @@ def _build_position_analysis(positions: pd.DataFrame, quotes: pd.DataFrame, stat
             or _substr_lookup(name_index, sector_name)
         )
         state = state_info.get("state") if state_info else None
+        raw_state = state_info.get("raw_state") if state_info else None
         profit_pct = row.get("profit_pct")
         stop_loss = row.get("stop_loss")
         if not state_info:
@@ -251,6 +255,7 @@ def _build_position_analysis(positions: pd.DataFrame, quotes: pd.DataFrame, stat
             "sector_name": sector_name,
             "sector_code": sector_code or row.get("sector_code") or "",
             "sector_state": state or "—",
+            "raw_sector_state": raw_state or "—",
             "state_date": state_info.get("date") if state_info else "",
             "priority": priority,
             "action": action,
@@ -674,8 +679,17 @@ def _render_portfolio_grid(analysis: pd.DataFrame):
         st.info("录入持仓后，这里会显示每只标的所属行业落在九宫格的哪个位置。")
         return
 
+    # 跟随全局九宫格口径；缺 raw_sector_state 列时优雅降级回已确认版
+    use_raw = use_raw_version()
+    col = ("raw_sector_state" if (use_raw and "raw_sector_state" in analysis.columns)
+           else "sector_state")
+    label = version_label() if col == "raw_sector_state" else "已确认（平滑后）"
+    st.caption(
+        f"当前口径：{label} ｜ 悬浮任一持仓点可看该格全部标的 ｜ 左侧栏可切换版本"
+    )
+
     df = analysis.copy()
-    df["_cell"] = df["sector_state"].map(lambda s: STATE_CELL.get(str(s)))
+    df["_cell"] = df[col].map(lambda s: STATE_CELL.get(str(s)))
     placed = df[df["_cell"].notna()].copy()
     missing = df[df["_cell"].isna()]
 
@@ -724,6 +738,12 @@ def _render_portfolio_grid(analysis: pd.DataFrame):
     mv_max = float(mv_series.max()) if mv_series.notna().any() else 0.0
     for (gx, gy), grp in placed.groupby(["gx", "gy"]):
         offs = _grid_offsets(len(grp))
+        # 同格持仓清单：悬浮任一持仓点即可看到该格全部标的（无需再逐点对照）
+        cell_names = [
+            str(r.get("security_name") or r.get("security_code") or "")[:8]
+            for _, r in grp.iterrows()
+        ]
+        cell_list_text = build_state_list_text(cell_names, per_line=4)
         for (dx, dy), (_, row) in zip(offs, grp.iterrows()):
             xs.append(gx + dx)
             ys.append(gy + dy)
@@ -743,9 +763,10 @@ def _render_portfolio_grid(analysis: pd.DataFrame):
                 str(row.get("security_name") or ""),
                 str(row.get("sector_name") or "—"),
                 str(row.get("sector_code") or "—"),
-                str(row.get("sector_state") or "—"),
+                str(row.get(col) or "—"),
                 f"¥{float(mv):,.0f}" if pd.notna(mv) else "暂无",
                 f"{float(pct):+.2f}%" if pd.notna(pct) else "暂无",
+                cell_list_text,
             ])
 
     fig.add_trace(go.Scatter(
@@ -759,7 +780,8 @@ def _render_portfolio_grid(analysis: pd.DataFrame):
             "<b>%{customdata[1]}</b>（%{customdata[0]}）<br>"
             "行业：%{customdata[2]}　%{customdata[3]}<br>"
             "行业状态：%{customdata[4]}<br>"
-            "市值：%{customdata[5]}　收益率：%{customdata[6]}"
+            "市值：%{customdata[5]}　收益率：%{customdata[6]}<br>"
+            "同格持仓：%{customdata[7]}"
             "<extra></extra>"
         ),
         showlegend=False,
