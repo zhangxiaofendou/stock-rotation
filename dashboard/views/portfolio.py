@@ -22,6 +22,7 @@ from portfolio.holdings import PortfolioHoldings
 from portfolio.advisor import PortfolioAdvisor
 from portfolio.stock_lookup import lookup_stock_info, normalize_code, resolve_sector
 from portfolio.sector_fill import check_and_fill_position, summarize_traces
+from portfolio.industry_resolver import format_sw_industry
 from portfolio.fees import estimate_trade_fee
 from portfolio.trade_import import parse_trades, trades_to_records, trade_dedup_key
 from dashboard.components.data_source_badge import render_src_badge
@@ -547,19 +548,25 @@ def _render_positions(service: PortfolioHoldings):
     table["收益率"] = table["profit_pct"].map(lambda x: f"{x:+.2f}%" if pd.notna(x) else "暂无")
     table["目标仓位"] = table["target_weight"].map(lambda x: f"{x:.1%}" if pd.notna(x) else "—")
     table["止损价"] = table["stop_loss"].map(lambda x: f"{x:.2f}" if pd.notna(x) else "—")
+    # 申万行业：只读离线快照，独立于「所属行业」(东财口径 → 881xxx 状态机)
+    table["申万行业"] = table["security_code"].astype(str).map(format_sw_industry)
     table = table.rename(columns={
         "security_code": "代码", "security_name": "名称", "asset_type": "类型",
         "sector_name": "所属行业", "quantity": "持仓数量", "avg_cost": "平均成本",
         "cost_amount": "成本金额", "opened_date": "首次建仓日", "note": "备注",
     })
     st.dataframe(
-        table[["代码", "名称", "类型", "所属行业", "持仓数量", "平均成本", "现价", "成本金额", "浮盈亏", "收益率", "目标仓位", "止损价", "首次建仓日", "备注"]],
+        table[["代码", "名称", "类型", "所属行业", "申万行业", "持仓数量", "平均成本", "现价", "成本金额", "浮盈亏", "收益率", "目标仓位", "止损价", "首次建仓日", "备注"]],
         hide_index=True, width="stretch",
         column_config={
             "平均成本": st.column_config.NumberColumn(format="¥%.4f"),
             "成本金额": st.column_config.NumberColumn(format="¥%.2f"),
             "持仓数量": st.column_config.NumberColumn(format="%.4f"),
         },
+    )
+    st.caption(
+        "「所属行业」是东财口径（用于 881xxx 板块状态机）；「申万行业」是独立的只读展示，"
+        "来自随仓库发布的申万一级/二级快照（成分截至 2021-12-13），新股/B股/ETF 可能显示「—」。"
     )
     with st.expander("✏️ 修改标的元数据（不新增交易）", expanded=False):
         edit_code = st.selectbox("选择标的", positions["security_code"].astype(str).tolist(), format_func=lambda c: f"{c} ｜ {positions.loc[positions['security_code'].astype(str) == c, 'security_name'].iloc[0]}")
