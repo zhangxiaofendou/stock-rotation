@@ -89,20 +89,21 @@ def main():
     from data.storage.parquet_store import ParquetStore
     from data.storage.sqlite_store import SQLiteStore
     sm = StateMachine(ParquetStore(), SQLiteStore())
-    check("版本戳升级到 v4（schema 变更）",
-          sm.STATE_LOGIC_VERSION == "2026-11-06-v4", sm.STATE_LOGIC_VERSION)
+    check("版本戳升级到 v5（两版隔离 + 输出语义变更）",
+          sm.STATE_LOGIC_VERSION == "2026-11-07-v5", sm.STATE_LOGIC_VERSION)
     s = sm.calc_state_series("881101")
     check("calc_state_series 输出 raw_state 列",
           s is not None and "raw_state" in s.columns,
           str(list(s.columns)) if s is not None else "None")
     if s is not None and "raw_state" in s.columns:
-        # 关键：state 应等于 raw_state 经平滑的结果 → 判定链路未被额外改动。
-        # 注：calc_state_series 是「先平滑、再 dropna」；对返回表重算平滑时，
-        # 被 dropna 删掉的行会让窗口少一天，边界可能有 1~2 行差异，故用 >=99%。
+        # v5 起两版「差闸门 + 差平滑」（v4 时只差平滑）。
+        # 因此 state 不再等于 smooth(raw_state)：这正是机会版零闸门的证据。
+        # 确认版判定链路未被改动，由 selfcheck_version_isolation.py 用 v4 模块
+        # 做逐日 100% 对比来守，这里不重复用近似阈值。
         rebuilt = sm._smooth_states(s["raw_state"], window=3)
         agree = (rebuilt.values == s["state"].values).mean() * 100
-        check("state ≈ smooth(raw_state)（判定/平滑未变）",
-              agree >= 99.0, f"一致率 {agree:.1f}%")
+        check("v5 两版已隔离：state != smooth(raw_state)（机会版零闸门）",
+              agree < 99.0, f"一致率 {agree:.1f}%（越低说明闸门确实只作用确认版）")
         check("raw_state 与 state 确有差异（列不是复制品）",
               (s["raw_state"] != s["state"]).any(),
               f"差异 {int((s['raw_state'] != s['state']).sum())} 行")
@@ -165,7 +166,7 @@ def main():
     check("待确认板块 B/C 都出现在页面",
           "待确认板块B" in text and "待确认板块C" in text, "")
     check("显示确认进度（已等待天数）", "已等待" in text or "今日刚进入" in text, "")
-    check("显示转正式率说明", "52.8%" in text, "")
+    check("显示长周期转正式率说明（零闸门新口径 45.4%）", "45.4%" in text, "")
     check("正式信号板块 A 仍在页面", "确认板块A" in text, "")
 
     # ---- 汇总 ----

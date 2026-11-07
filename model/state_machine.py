@@ -126,13 +126,18 @@ class StateMachine:
     NINE_MIN_RSM = 0.0
     NINE_CROSS_FLOOR = None
     NINE_CROSS_CEIL = 75
+    # 作用域约束（2026-11-07 用户明确要求）：以上 NINE_* 闸门**只对确认版 state 生效**。
+    # 机会版 raw_state 一律零闸门，保留未经任何过滤的原始判定，供用户对照做决策。
+    # 实现见 _determine_states_vectorized(apply_nine_gate=...) 与 calc_state_series。
 
-    # 状态逻辑版本戳：随「判定规则」或「输出 schema」变更而自增。
+    # 状态逻辑版本戳：随「判定规则」或「输出语义」变更而自增。
     # 写入状态快照；远端加载快照时若版本不符则全量重算，
     # 保证部署后远端一定用新逻辑/新列（解决「跑了哪版」痛点）。
-    # v4 (2026-11-06): 仅新增只读展示列 raw_state / pending_days 供「双轨机会点」使用，
-    #   判定规则、⑨闸门、平滑窗口完全未变；升版是为了让缺列的旧快照强制重算。
-    STATE_LOGIC_VERSION = "2026-11-06-v4"
+    # v4 (2026-11-06): 仅新增只读展示列 raw_state / pending_days 供「双轨机会点」使用。
+    # v5 (2026-11-07): 闸门从「判定层」移到「确认层」——确认版 state 逐日完全不变，
+    #   但 raw_state 改为「零闸门 + 零平滑」的纯原始判定（此前它同样吃了 cap75）。
+    #   输出语义变了，必须升版让远端旧快照强制重算，否则机会版仍带闸门。
+    STATE_LOGIC_VERSION = "2026-11-07-v5"
 
     # 想法2 绝对值斜率门槛（双保险）：③加速冲顶 / ⑥弱转强 要求 RS动量显著为正
     #   rs_momentum > 0 且 rs_momentum > K × rolling_std(rs_momentum)
@@ -322,7 +327,8 @@ class StateMachine:
         )
         return state
 
-    def _determine_states_vectorized(self, df: pd.DataFrame) -> pd.Series:
+    def _determine_states_vectorized(self, df: pd.DataFrame,
+                                     apply_nine_gate: bool = True) -> pd.Series:
         """
         向量化批量状态判断（比逐行 iterrows 快 50-100x）
 
@@ -330,6 +336,10 @@ class StateMachine:
             df: 含 trend / rs_momentum_percentile 列，
                 可选含 rs_momentum_cross_pct（横截面领跑闸门）、
                 rs_momentum / rs_momentum_abs_sigma（想法2绝对值门槛）
+            apply_nine_gate: 是否应用 ⑨ 确认闸门（NINE_* 系列）。
+                True  = 确认版 state 链路（闸门 + 因果平滑），默认，保持历史行为；
+                False = 机会版 raw_state 链路（零闸门、零平滑的纯原始判定），
+                        仅用于展示对照，绝不参与交易动作/评分/advisor。
 
         返回:
             pd.Series: 状态字符串
@@ -397,8 +407,9 @@ class StateMachine:
             state[weak_enh] = down[weak_enh]
 
         # ⑨底背离确认闸门（可配置，见类常量 NINE_* 注释与 11-06 勘误）。
-        # 默认仅要求 RS 动量真转正；横截面上下限默认关闭。
-        if rsm is not None:
+        # **仅确认版 state 链路使用**：apply_nine_gate=False 时整块跳过，
+        # 机会版得到「增强 + 下跌」的全部原始候选，一个都不删（用户 2026-11-07 要求）。
+        if apply_nine_gate and rsm is not None:
             nine_mask = (rs_dir == "增强") & (trend_norm == "下跌")
             min_rsm = getattr(self, "NINE_MIN_RSM", 0.0)
             floor_ = getattr(self, "NINE_CROSS_FLOOR", None)
@@ -572,14 +583,16 @@ class StateMachine:
                 .std()
             )
 
-        # 向量化状态判断（替代慢速的 iterrows 循环）
-        merged["state"] = self._determine_states_vectorized(merged)
+        # ---- 两版彻底隔离（2026-11-07 用户要求：稳健性改动只放确认版）----
+        # ① 机会版 raw_state：零闸门、零平滑的纯原始判定，仅作展示对照。
+        #    不参与任何判定、评分、advisor、建仓动作；一个信号都不删。
+        merged["raw_state"] = self._determine_states_vectorized(
+            merged, apply_nine_gate=False)
 
-        # 保留平滑前的原始状态（**只读展示用**，供「待确认机会」双轨分层）
-        # 注意：不参与任何判定、评分、advisor 逻辑，仅作为一列输出。
-        merged["raw_state"] = merged["state"].copy()
-
-        # 因果模态平滑（窗口3）：抑制单日抖动，等效最短持续期
+        # ② 确认版 state：应用 NINE_* 确认闸门，再做因果模态平滑（窗口3）。
+        #    这一路的逐日结果必须与 v4 完全一致（自检里有回归断言）。
+        merged["state"] = self._determine_states_vectorized(
+            merged, apply_nine_gate=True)
         merged["state"] = self._smooth_states(merged["state"], window=3)
 
         # 过滤掉RS动量分位数为NaN的行
@@ -645,7 +658,8 @@ class StateMachine:
                     # 双保险：即便版本戳碰巧一致，缺展示列也要重算，
                     # 否则看板「待确认机会」区会永远空白。
                     cols_ok = ("raw_state" in cached.columns
-                               and "pending_days" in cached.columns)
+                               and "pending_days" in cached.columns
+                               and "confirmed_days" in cached.columns)
                     if is_snapshot_stale(snapshot_path, rs_dir):
                         logger.warning(
                             f"快照过期(底层RS已更新)，丢弃并全量重算")
@@ -723,17 +737,24 @@ class StateMachine:
                 rs_percentile = row.get("rs_percentile") if "rs_percentile" in row.index else None
                 rs_cross = row.get("rs_momentum_cross_pct") if "rs_momentum_cross_pct" in row.index else None
 
-                # 双轨「确认进度」：从目标日往前数，连续多少天
-                # 「原始状态已进买入区、但平滑尚未确认」。
+                # 双轨「确认进度」/「连续确认天数」：
+                #   pending_days   —— 原始状态已进买入区、平滑尚未确认的连续天数（机会版用）
+                #   confirmed_days —— 确认版 state 连续处于买入区的天数（建仓闸门用）
                 # 历史窗口严格截断到目标日为止，绝不使用未来数据（因果）。
                 pending_days = 0
-                if "raw_state" in state_series.columns:
-                    buy_states = {self.STATE_6, self.STATE_9}
-                    if date is not None:
-                        hist = state_series[
-                            state_series["date"] <= pd.to_datetime(date)].tail(10)
+                confirmed_days = 0
+                buy_states = {self.STATE_6, self.STATE_9}
+                if date is not None:
+                    hist = state_series[
+                        state_series["date"] <= pd.to_datetime(date)].tail(10)
+                else:
+                    hist = state_series.tail(10)
+                for _, h in hist.iloc[::-1].iterrows():
+                    if h["state"] in buy_states:
+                        confirmed_days += 1
                     else:
-                        hist = state_series.tail(10)
+                        break
+                if "raw_state" in state_series.columns:
                     for _, h in hist.iloc[::-1].iterrows():
                         if h["raw_state"] in buy_states and h["state"] not in buy_states:
                             pending_days += 1
@@ -746,6 +767,7 @@ class StateMachine:
                     "state": row["state"],
                     "raw_state": row.get("raw_state"),  # 只读展示列，不参与判定
                     "pending_days": pending_days,
+                    "confirmed_days": confirmed_days,
                     "trend": row["trend"],
                     "rs_percentile": rs_percentile if rs_percentile is not None and not np.isnan(rs_percentile) else None,
                     "rs_momentum_percentile": row["rs_momentum_percentile"],

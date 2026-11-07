@@ -59,7 +59,8 @@ def render_grid_version_picker():
     st.session_state[KEY] = picked
     if picked == RAW:
         st.caption(
-            "观察版：展示未经平滑确认的即时判定，仅供对照，**不是交易依据**；"
-            "正式信号与九宫格判定仍以「已确认」版为准。"
+            "观察版：**零闸门、零平滑**的原始判定，含全部高位反抽，"
+            "不产生任何交易动作，仅供对照，**不是交易依据**；"
+            "一切确认闸门、防抖与建仓条件只作用于「已确认」版。"
         )
     return picked

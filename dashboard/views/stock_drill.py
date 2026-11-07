@@ -23,6 +23,9 @@ from config.logger import get_logger
 from model.state_machine import StateMachine
 from model.transition import TransitionRules
 from model.opportunity import split_opportunities, pending_label, CONVERSION_HINT
+from model.build_gate import (
+    build_gate_label, RISK_DISCLOSURE, OPPORTUNITY_TRACK_NOTE, TRACK_CONFIRMED,
+)
 from ai.multi_factor import rank_stocks
 from dashboard.components.drill_pickers import (
     load_all_sector_states,
@@ -1441,7 +1444,14 @@ def _render_same_state_sectors(current_state: str, current_code: str):
         )
         if not buy_sectors.empty:
             for _, r in buy_sectors.iterrows():
-                st.caption(f"• {r.get('sector_name', '')} ({r.get('sector_code', '')}) — {r.get('state', '')}")
+                # 建仓闸门只作用于确认版；机会版不调用（零动作）
+                gate_note = build_gate_label(
+                    r.get("state", ""), r.get("confirmed_days", 0),
+                    track=TRACK_CONFIRMED)
+                st.caption(
+                    f"• {r.get('sector_name', '')} ({r.get('sector_code', '')}) "
+                    f"— {r.get('state', '')} ｜ {gate_note}")
+            st.caption(RISK_DISCLOSURE)
         else:
             st.caption("暂无买入信号")
 
@@ -1465,6 +1475,7 @@ def _render_same_state_sectors(current_state: str, current_code: str):
     st.caption(
         "这些板块的**原始状态**已进入买入区，但平滑确认还没跟上。"
         "此区独立于上方「买入信号」，仅供观察，不参与任何判定或评分。"
+        + OPPORTUNITY_TRACK_NOTE
     )
     if not pending_sectors.empty:
         for _, r in pending_sectors.head(12).iterrows():
