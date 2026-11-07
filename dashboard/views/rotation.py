@@ -34,7 +34,10 @@ from signal_tracker.performance import get_sector_signal_summary
 from ai.consensus import compute_sector_consensus
 from model.confirmation import arbitrate_sector
 from dashboard.components.data_source_badge import render_src_badge
-from dashboard.components.grid_version import state_column, version_label
+from dashboard.components.grid_version import (
+    state_column, version_label, dual_mode, get_grid_mode,
+    use_raw_version, CONFIRMED,
+)
 from model.opportunity import build_state_list_text
 
 # 状态颜色映射
@@ -561,42 +564,29 @@ def _select_heatmap_state(state_label: str):
     st.session_state.pop("merge_sector_picker", None)
 
 
-def _render_heatmap_clickable(state_df: pd.DataFrame):
-    """渲染九宫格热力图及原生筛选按钮（跟随全局状态口径）。
+def _heatmap_diff_states(state_df: pd.DataFrame):
+    """两版计数不一致的格子集合（dual 差异高亮用）。"""
+    if state_df is None or "raw_state" not in getattr(state_df, "columns", []):
+        return set()
+    a = state_df["state"].value_counts().to_dict()
+    b = state_df["raw_state"].value_counts().to_dict()
+    return {s for s in (set(a) | set(b)) if a.get(s, 0) != b.get(s, 0)}
 
-    `components.html` 只能嵌入 iframe，无法向 Python 回传点击事件；因此每个格子
-    使用 Streamlit 原生按钮触发筛选，确保云端与本地都可稳定联动板块详情。
 
-    双版本（与全站九宫格一致）：
-      - 按 state_column(state_df) 取当前版本列计数；另一版仅作灰字对照 + 差异角标。
-      - 格子 title 带该状态完整板块名单（hover 可看），格子里仍只列前 8 个。
-      - 切到「原始」时用虚线边框 + caption 明确标注观察版，避免误当交易依据。
-    """
+def _render_single_heatmap(state_df: pd.DataFrame, col: str, title: str,
+                           is_raw: bool, selected_state=None, diff_states=None):
+    """渲染单个版本的九宫格热力图（含筛选按钮）。"""
     from html import escape as _esc  # 板块名进 HTML 前统一转义
 
-    if state_df is None or state_df.empty:
-        st.warning("暂无数据")
-        return
-
-    col = state_column(state_df)
-    other_col = "state" if col == "raw_state" else "raw_state"
-    has_other = other_col in state_df.columns
-    other_counts = state_df[other_col].value_counts().to_dict() if has_other else {}
-    is_raw = col == "raw_state"
-
-    st.caption(
-        f"当前口径：{version_label()} ｜ 悬浮格子看完整板块名单"
-        + (" ｜ 灰字为另一版计数，角标为差值" if has_other else "")
-        + (" ｜ 观察版仅供对照，不是交易依据" if is_raw else "")
-        + " ｜ 板块详情与买卖信号固定用「已确认」口径"
-    )
-
+    st.markdown(f"**{title}**", unsafe_allow_html=True)
     grid = [
         "①领涨减速", "②稳健上行", "③加速冲顶",
         "④强转弱", "⑤中性震荡", "⑥弱转强",
         "⑦持续杀跌", "⑧下跌中继", "⑨底背离",
     ]
-    selected_state = st.session_state.get("rotation_hm_state")
+    other_col = "state" if col == "raw_state" else "raw_state"
+    has_other = other_col in state_df.columns
+    other_counts = state_df[other_col].value_counts().to_dict() if has_other else {}
 
     for row_start in range(0, len(grid), 3):
         columns = st.columns(3)
@@ -606,13 +596,15 @@ def _render_heatmap_clickable(state_df: pd.DataFrame):
             count = len(subset)
             other = int(other_counts.get(state_label, count)) if has_other else count
             delta = other - count
-            title = build_state_list_text(sectors, line_break="\n")
+            title_attr = build_state_list_text(sectors, line_break="\n")
             color = STATE_COLORS.get(state_label, "#9E9E9E")
             emoji = STATE_EMOJI.get(state_label, "")
             signal = get_state_signal(state_label)
             signal_color = get_state_signal_color(state_label)
             bg = STATE_BG_COLORS.get(state_label, "background-color:#F5F5F5;")
             is_selected = state_label == selected_state
+            diff_border = (f"border:3px solid #E65100;"
+                           if (diff_states and state_label in diff_states) else "")
             border = (f"3px solid {color}" if is_selected
                       else "2px dashed #BA7517" if is_raw else "1px solid #e0e0e0")
             shadow = f"box-shadow:0 0 0 3px {color}33;" if is_selected else ""
@@ -633,7 +625,7 @@ def _render_heatmap_clickable(state_df: pd.DataFrame):
             with column:
                 st.markdown(
                     f"""
-                    <div title="{title}" style="{bg} min-height:178px; padding:12px; border:{border}; border-radius:8px; text-align:center; {shadow}">
+                    <div title="{title_attr}" style="{bg} min-height:178px; padding:12px; {diff_border} border:{border}; border-radius:8px; text-align:center; {shadow}">
                       <div style="color:{color}; font-weight:700; font-size:14px;">{emoji} {state_label}{sup}{selected_badge}</div>
                       <span style="display:inline-block; margin:5px 0 6px; padding:1px 10px; border-radius:10px; color:#fff; font-size:12px; font-weight:700; background:{signal_color};">{signal}</span>
                       <div style="color:{color}; font-size:22px; font-weight:700;">{count}</div>
@@ -645,7 +637,7 @@ def _render_heatmap_clickable(state_df: pd.DataFrame):
                 )
                 st.button(
                     "✓ 当前已选" if is_selected else f"查看 {state_label} 板块",
-                    key=f"rotation_hm_select_{state_label}",
+                    key=f"rotation_hm_select_{col}_{state_label}",
                     type="primary" if is_selected else "secondary",
                     width="stretch",
                     disabled=is_selected,
@@ -663,6 +655,47 @@ def _render_heatmap_clickable(state_df: pd.DataFrame):
             f' <span style="color:#666;">{item["desc"]}（{states}）</span></span>'
         )
     st.markdown("".join(legend_items), unsafe_allow_html=True)
+
+
+def _render_heatmap_clickable(state_df: pd.DataFrame):
+    """渲染九宫格热力图及原生筛选按钮。
+
+    并排对照模式（默认）：左「已确认」右「原始」两个热力图同时显示，差异格橙色边框高亮，
+    一眼看出两版不同；两版共用同一筛选状态，点任一版按钮都筛选同一状态。
+
+    单版模式（全局切到只看已确认/只看原始）：只显示一版，原始版带观察版免责标注。
+    板块详情与买卖信号始终固定用「已确认」口径（不随观察版变化）。
+    """
+    if state_df is None or state_df.empty:
+        st.warning("暂无数据")
+        return
+
+    selected_state = st.session_state.get("rotation_hm_state")
+
+    if dual_mode() and "raw_state" in state_df.columns:
+        diff_states = _heatmap_diff_states(state_df)
+        st.caption(
+            "并排对照：左 = 已确认（平滑后，正式口径） ｜ 右 = 原始·未防抖（观察版，不是交易依据）"
+            " ｜ 🟠 橙色边框格 = 两版计数不同 ｜ 板块详情与买卖信号固定用「已确认」口径"
+        )
+        c1, c2 = st.columns(2)
+        with c1:
+            _render_single_heatmap(state_df, "state", "✅ 已确认（平滑后）", False, selected_state, diff_states)
+        with c2:
+            _render_single_heatmap(state_df, "raw_state", "🔶 原始 · 未防抖", True, selected_state, diff_states)
+        return
+
+    if use_raw_version() and "raw_state" in state_df.columns:
+        col, is_raw, title = "raw_state", True, "原始 · 未防抖（观察版）"
+        st.caption(
+            "观察版：零闸门、零平滑，含全部高位反抽，仅供对照，不是交易依据；"
+            "板块详情与买卖信号固定用「已确认」口径。"
+        )
+    else:
+        col, is_raw, title = "state", False, "已确认（平滑后）"
+        if get_grid_mode() == CONFIRMED:
+            st.caption("当前仅显示「已确认（平滑后）」正式口径；原始观察版见并排对照模式。")
+    _render_single_heatmap(state_df, col, title, is_raw, selected_state)
 
 
 @st.cache_data(ttl=86400)

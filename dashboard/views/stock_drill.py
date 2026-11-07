@@ -38,7 +38,7 @@ from dashboard.components.drill_pickers import (
     render_state_grid_visual as _render_state_grid_visual,
 )
 from dashboard.components.data_source_badge import render_src_badge
-from dashboard.components.grid_version import state_column
+from dashboard.components.grid_version import state_column, dual_mode
 
 logger = get_logger(__name__)
 
@@ -1407,7 +1407,11 @@ def _render_same_state_sectors(current_state: str, current_code: str):
                 sn = r.get("sector_name", sc)
                 rs = r.get("rs_momentum_percentile", None)
                 rs_str = f" | RS: {rs:.1f}%" if rs is not None and not pd.isna(rs) else ""
-                st.caption(f"• {sn} ({sc}){rs_str}")
+                raw_s = r.get("raw_state", "")
+                if dual_mode() and raw_s and raw_s != current_state:
+                    st.caption(f"• {sn} ({sc}){rs_str} ｜ 🔶原始: {raw_s}")
+                else:
+                    st.caption(f"• {sn} ({sc}){rs_str}")
         else:
             st.caption("仅此板块处于该状态")
 

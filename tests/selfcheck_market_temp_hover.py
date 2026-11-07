@@ -21,17 +21,24 @@ TARGET = os.path.join(ROOT, "dashboard", "views", "market_temp.py")
 
 _STUB = None
 
-# 修复时新增的两段（用于构造"修复前"变体）
-NEW_DIST_BLOCK = '''            # 悬停用行业列表：代码→名称，每行 6 个避免 tooltip 过宽溢出
-            names = [get_sector_name(c) for c in codes]
-            sectors_text = "<br>".join(
-                "、".join(names[i:i + 6]) for i in range(0, len(names), 6)
-            ) if names else "—"
+# 修复时新增的两段（用于构造"修复前"变体）。
+# 注意：market_temp 经 dual 重构后，行业列表构建被抽到 _build_dist_from_state_df
+# / _build_dist_from_dict 两个 helper 内（两段源码逐字相同），故剥离时必须 replace
+# 全部出现（count=-1），否则只剥掉第一处、测试仍走第二处而误报"修复前已含行业名"。
+NEW_DIST_BLOCK = '''            names = [get_sector_name(c) for c in codes]
+            sectors_text = ("<br>".join(
+                "、".join(names[i:i + 6]) for i in range(0, len(names), 6))
+                if names else "—")
+            data.append({"state": stt, "count": len(codes),
+                         "color": STATE_COLORS.get(stt, "#9E9E9E"), "sectors": sectors_text})
 '''
-NEW_HOVER_BLOCK = '''            custom_data=["sectors"],
+# 剥离后用"不绑定 sectors"的等价 append 替换，避免 NameError 且保留数据。
+NEW_DIST_BLOCK_REPLACEMENT = '''            data.append({"state": stt, "count": len(codes),
+                         "color": STATE_COLORS.get(stt, "#9E9E9E")})
 '''
-NEW_SECTORS_LINE = '''                "sectors": sectors_text,
+NEW_HOVER_BLOCK = '''            customdata=[[s] for s in dist_df["sectors"]],
 '''
+NEW_SECTORS_LINE = 'custom_data=["sectors"]'
 
 
 def install_streamlit_stub():
@@ -65,7 +72,8 @@ def load_variant(strip_hover=False):
         assert NEW_DIST_BLOCK in src, "锚点1不存在，脚本过期"
         assert NEW_HOVER_BLOCK in src, "锚点2不存在，脚本过期"
         assert NEW_SECTORS_LINE in src, "锚点3不存在，脚本过期"
-        src = src.replace(NEW_DIST_BLOCK, "", 1)
+        # 替换（非删除）dist 块：两个 helper 都含该块，必须全部替换（count=-1）
+        src = src.replace(NEW_DIST_BLOCK, NEW_DIST_BLOCK_REPLACEMENT)
         src = src.replace(NEW_HOVER_BLOCK, "", 1)
         src = src.replace(NEW_SECTORS_LINE, "", 1)
     mod = types.ModuleType("market_temp_hover_under_test")
@@ -84,7 +92,7 @@ def pie_customdata(mod):
         "⑨底背离": ["881104"],
     }
     group_stats = {}
-    mod.load_market_data = lambda: (
+    mod.load_market_data = lambda use_raw=False: (
         {"mode": "normal", "reason": "测试"}, state_df, state_dist,
         20, 10, 5, group_stats,
     )
@@ -111,7 +119,10 @@ def main():
     old_text = "" if old_cd is None else " ".join(
         str(v) for row in old_cd for v in (row if hasattr(row, "__iter__") else [row])
     )
-    if "行业" not in old_text:
+    # 用"已解析出的真实行业名"（如 行业881101）而非字面"行业"，
+    # 因为修复前变体的饼图 hovertemplate 仍含字面"行业：%{customdata[0]}"，
+    # 只有真正把板块名绑进 customdata 后，customdata 里才会出现 行业881101。
+    if "行业881101" not in old_text:
         print("      OK: 复现成功 -> 旧实现饼图悬停无行业列表")
     else:
         print("      FAIL: 修复前居然已含行业名，测试无效")

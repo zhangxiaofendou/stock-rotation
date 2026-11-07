@@ -19,7 +19,7 @@ from model.state_machine import StateMachine
 from model.circuit_breaker import CircuitBreaker
 from config.sector_map import SECTOR_GROUPS, get_sector_name
 from dashboard.components.data_source_badge import render_src_badge
-from dashboard.components.grid_version import use_raw_version, version_label
+from dashboard.components.grid_version import use_raw_version, version_label, dual_mode
 
 # 状态颜色
 STATE_COLORS = {
@@ -301,6 +301,55 @@ def _render_market_overview():
     with st.spinner("加载市场数据..."):
         _loaded = load_market_data(use_raw=use_raw_version())
     # 兼容旧版 7 元组返回值（历史单测/缓存仍可能给 7 项）
+
+    # —— 九宫格分布图 helper（dual 并排 / 单版复用）——
+    def _build_dist_from_state_df(sdf, col):
+        data = []
+        for stt in ALL_STATES:
+            codes = sdf[sdf[col] == stt]["sector_code"].tolist()
+            names = [get_sector_name(c) for c in codes]
+            sectors_text = ("<br>".join(
+                "、".join(names[i:i + 6]) for i in range(0, len(names), 6))
+                if names else "—")
+            data.append({"state": stt, "count": len(codes),
+                         "color": STATE_COLORS.get(stt, "#9E9E9E"), "sectors": sectors_text})
+        return data
+
+    def _build_dist_from_dict(dist):
+        data = []
+        for stt in ALL_STATES:
+            codes = dist.get(stt, [])
+            names = [get_sector_name(c) for c in codes]
+            sectors_text = ("<br>".join(
+                "、".join(names[i:i + 6]) for i in range(0, len(names), 6))
+                if names else "—")
+            data.append({"state": stt, "count": len(codes),
+                         "color": STATE_COLORS.get(stt, "#9E9E9E"), "sectors": sectors_text})
+        return data
+
+    def _render_dist_charts(dist_data, title):
+        st.markdown(f"**{title}**")
+        dist_df = pd.DataFrame(dist_data)
+        fig_dist = go.Figure()
+        fig_dist.add_trace(go.Bar(
+            x=dist_df["state"], y=dist_df["count"],
+            marker_color=dist_df["color"], text=dist_df["count"], textposition="auto",
+            customdata=[[s] for s in dist_df["sectors"]],
+            hovertemplate=("<b>%{x}</b><br>板块数：%{y}<br>%{customdata[0]}<extra></extra>"),
+        ))
+        fig_dist.update_layout(height=350, margin={"l": 10, "r": 10, "t": 10, "b": 60},
+                               xaxis={"tickangle": 30}, yaxis_title="板块数量")
+        st.plotly_chart(fig_dist, width="stretch")
+        fig_pie = px.pie(
+            dist_df[dist_df["count"] > 0], values="count", names="state",
+            color="state", color_discrete_map={s: STATE_COLORS.get(s, "#9E9E9E") for s in dist_df["state"]},
+            hole=0.4, custom_data=["sectors"])
+        fig_pie.update_layout(height=400, margin={"l": 10, "r": 10, "t": 10, "b": 10})
+        fig_pie.update_traces(
+            textposition="inside", textinfo="percent+label",
+            hovertemplate=("<b>%{label}</b><br>板块数：%{value}（%{percent}）<br>"
+                           "行业：%{customdata[0]}<extra></extra>"))
+        st.plotly_chart(fig_pie, width="stretch")
     if len(_loaded) >= 8:
         (market_status, state_df, state_dist, up_count, down_count,
          flat_count, group_stats, breadth_lists) = _loaded[:8]
@@ -403,72 +452,18 @@ def _render_market_overview():
     st.subheader("九宫格状态分布")
     render_src_badge("derived", base=["ths_kline"])
     st.caption(
-        f"当前口径：{version_label()} ｜ 左侧栏可切换「已确认 / 原始·未防抖」；悬浮柱形或扇区可看板块列表。"
-        " 注：买入/卖出信号统计始终按已确认口径（正式信号不随观察版变化）。"
+        "并排对照（默认）：左 = 已确认（平滑后，正式口径）｜ 右 = 原始·未防抖（观察版，不是交易依据）；"
+        "单版模式跟随左侧栏选择。买入/卖出信号统计（下方风格雷达等）始终按已确认口径（正式信号不随观察版变化）。"
     )
 
-    if state_dist:
-        # 准备分布数据
-        dist_data = []
-        for state in ALL_STATES:
-            codes = state_dist.get(state, [])
-            # 悬停用行业列表：代码→名称，每行 6 个避免 tooltip 过宽溢出
-            names = [get_sector_name(c) for c in codes]
-            sectors_text = "<br>".join(
-                "、".join(names[i:i + 6]) for i in range(0, len(names), 6)
-            ) if names else "—"
-            dist_data.append({
-                "state": state,
-                "count": len(codes),
-                "color": STATE_COLORS.get(state, "#9E9E9E"),
-                "sectors": sectors_text,
-            })
-
-        dist_df = pd.DataFrame(dist_data)
-
-        # 柱状图
-        fig_dist = go.Figure()
-        fig_dist.add_trace(go.Bar(
-            x=dist_df["state"],
-            y=dist_df["count"],
-            marker_color=dist_df["color"],
-            text=dist_df["count"],
-            textposition="auto",
-            customdata=[[s] for s in dist_df["sectors"]],
-            hovertemplate=(
-                "<b>%{x}</b><br>板块数：%{y}<br>%{customdata[0]}"
-                "<extra></extra>"
-            ),
-        ))
-        fig_dist.update_layout(
-            height=350,
-            margin={"l": 10, "r": 10, "t": 10, "b": 60},
-            xaxis={"tickangle": 30},
-            yaxis_title="板块数量",
-        )
-        st.plotly_chart(fig_dist, width="stretch")
-
-        # 饼图
-        fig_pie = px.pie(
-            dist_df[dist_df["count"] > 0],
-            values="count",
-            names="state",
-            color="state",
-            color_discrete_map={s: STATE_COLORS.get(s, "#9E9E9E") for s in dist_df["state"]},
-            hole=0.4,
-            custom_data=["sectors"],
-        )
-        fig_pie.update_layout(height=400, margin={"l": 10, "r": 10, "t": 10, "b": 10})
-        fig_pie.update_traces(
-            textposition="inside",
-            textinfo="percent+label",
-            hovertemplate=(
-                "<b>%{label}</b><br>板块数：%{value}（%{percent}）<br>"
-                "行业：%{customdata[0]}"
-                "<extra></extra>"
-            ),
-        )
-        st.plotly_chart(fig_pie, width="stretch")
+    if dual_mode() and "raw_state" in state_df.columns:
+        c1, c2 = st.columns(2)
+        with c1:
+            _render_dist_charts(_build_dist_from_state_df(state_df, "state"), "✅ 已确认（平滑后）")
+        with c2:
+            _render_dist_charts(_build_dist_from_state_df(state_df, "raw_state"), "🔶 原始 · 未防抖")
+    elif state_dist:
+        _render_dist_charts(_build_dist_from_dict(state_dist), "九宫格状态分布")
 
     # ================================================================
     # 风格雷达：板块组强弱统计

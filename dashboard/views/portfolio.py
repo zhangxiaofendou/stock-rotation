@@ -28,7 +28,7 @@ from portfolio.trade_import import parse_trades, trades_to_records, trade_dedup_
 from dashboard.components.data_source_badge import render_src_badge
 from dashboard.components.state_grid import STATE_COLORS
 from dashboard.components.version_indicator import render_version_indicator
-from dashboard.components.grid_version import use_raw_version, version_label
+from dashboard.components.grid_version import use_raw_version, version_label, dual_mode
 from model.opportunity import build_state_list_text
 
 
@@ -620,11 +620,23 @@ def _render_position_analysis(service: PortfolioHoldings, positions: pd.DataFram
     c1.metric("尽快决策", f"{urgent} 只")
     c2.metric("优先复核", f"{review} 只")
     c3.metric("观察/持有", f"{observe} 只")
-    view = analysis[["priority", "security_code", "security_name", "sector_name", "sector_code", "sector_state", "market_price", "profit_pct", "action", "reason"]].copy()
-    view = view.rename(columns={
-        "priority": "优先级", "security_code": "代码", "security_name": "名称", "sector_name": "所属行业",
-        "sector_code": "行业代码", "sector_state": "板块状态", "market_price": "现价", "profit_pct": "收益率", "action": "建议动作", "reason": "分析依据",
-    })
+    has_raw = "raw_sector_state" in analysis.columns
+    if dual_mode() and has_raw:
+        view = analysis[["priority", "security_code", "security_name", "sector_name", "sector_code",
+                        "sector_state", "raw_sector_state", "market_price", "profit_pct", "action", "reason"]].copy()
+        view = view.rename(columns={
+            "priority": "优先级", "security_code": "代码", "security_name": "名称", "sector_name": "所属行业",
+            "sector_code": "行业代码", "sector_state": "确认版状态", "raw_sector_state": "原始版状态",
+            "market_price": "现价", "profit_pct": "收益率", "action": "建议动作", "reason": "分析依据",
+        })
+    else:
+        view = analysis[["priority", "security_code", "security_name", "sector_name", "sector_code",
+                        "sector_state", "market_price", "profit_pct", "action", "reason"]].copy()
+        view = view.rename(columns={
+            "priority": "优先级", "security_code": "代码", "security_name": "名称", "sector_name": "所属行业",
+            "sector_code": "行业代码", "sector_state": "板块状态", "market_price": "现价", "profit_pct": "收益率",
+            "action": "建议动作", "reason": "分析依据",
+        })
     view["现价"] = view["现价"].map(lambda x: f"¥{x:,.2f}" if pd.notna(x) else "暂无")
     view["收益率"] = view["收益率"].map(lambda x: f"{x:+.2f}%" if pd.notna(x) else "暂无")
     st.dataframe(view, hide_index=True, width="stretch", column_config={
@@ -670,24 +682,10 @@ def _hex_rgba(hex_color: str, alpha: float) -> str:
     return f"rgba({r},{g},{b},{alpha})"
 
 
-def _render_portfolio_grid(analysis: pd.DataFrame):
-    """把持仓标的按其所属行业的九宫格状态，画在 3×3 网格上。"""
+def _render_grid_scatter(analysis: pd.DataFrame, col: str, label: str):
+    """把持仓标的按其所属行业的九宫格状态，画在 3×3 网格上（单版）。"""
     import plotly.graph_objects as go  # 懒加载:plotly ~10MB,仅在使用此函数时加载
-    st.subheader("持仓行业九宫格分布")
-    render_src_badge("derived", base=["user", "sector_state"])
-    if analysis is None or analysis.empty:
-        st.info("录入持仓后，这里会显示每只标的所属行业落在九宫格的哪个位置。")
-        return
-
-    # 跟随全局九宫格口径；缺 raw_sector_state 列时优雅降级回已确认版
-    use_raw = use_raw_version()
-    col = ("raw_sector_state" if (use_raw and "raw_sector_state" in analysis.columns)
-           else "sector_state")
-    label = version_label() if col == "raw_sector_state" else "已确认（平滑后）"
-    st.caption(
-        f"当前口径：{label} ｜ 悬浮任一持仓点可看该格全部标的 ｜ 左侧栏可切换版本"
-    )
-
+    st.markdown(f"**{label}**", unsafe_allow_html=True)
     df = analysis.copy()
     df["_cell"] = df[col].map(lambda s: STATE_CELL.get(str(s)))
     placed = df[df["_cell"].notna()].copy()
@@ -695,7 +693,7 @@ def _render_portfolio_grid(analysis: pd.DataFrame):
 
     if placed.empty:
         st.warning(
-            f"当前 {len(df)} 只持仓都还没关联到行业状态，无法定位九宫格。"
+            "当前持仓都还没关联到行业状态，无法定位九宫格。"
             "可在上方「修改标的元数据」补一个 881xxx 板块代码，或等数据管线补齐行业状态。"
         )
         return
@@ -714,7 +712,6 @@ def _render_portfolio_grid(analysis: pd.DataFrame):
     for state, (x, y) in STATE_CELL.items():
         color = STATE_COLORS.get(state, "#9E9E9E")
         cnt, mv = cell_stat.get((x, y), (0, 0.0))
-        # 有持仓的格子底色更明显，空格子淡化，一眼看出仓位聚在哪
         fig.add_shape(
             type="rect", x0=x - 0.5, x1=x + 0.5, y0=y - 0.5, y1=y + 0.5,
             line={"color": color if cnt else "#DDDDDD", "width": 2 if cnt else 0.6},
@@ -725,10 +722,10 @@ def _render_portfolio_grid(analysis: pd.DataFrame):
             x=x, y=y + 0.42, text=f"<b>{state}</b>", showarrow=False,
             font={"size": 12, "color": color},
         )
-        label = f"{cnt} 只 · ¥{mv:,.0f}" if cnt else "无持仓"
+        lbl = f"{cnt} 只 · ¥{mv:,.0f}" if cnt else "无持仓"
         fig.add_annotation(
             x=x, y=y - 0.42,
-            text=f"<span style='color:{'#333' if cnt else '#BBB'};font-size:11px'>{label}</span>",
+            text=f"<span style='color:{'#333' if cnt else '#BBB'};font-size:11px'>{lbl}</span>",
             showarrow=False,
         )
 
@@ -738,7 +735,6 @@ def _render_portfolio_grid(analysis: pd.DataFrame):
     mv_max = float(mv_series.max()) if mv_series.notna().any() else 0.0
     for (gx, gy), grp in placed.groupby(["gx", "gy"]):
         offs = _grid_offsets(len(grp))
-        # 同格持仓清单：悬浮任一持仓点即可看到该格全部标的（无需再逐点对照）
         cell_names = [
             str(r.get("security_name") or r.get("security_code") or "")[:8]
             for _, r in grp.iterrows()
@@ -799,12 +795,6 @@ def _render_portfolio_grid(analysis: pd.DataFrame):
         hovermode="closest",
     )
     st.plotly_chart(fig, width="stretch")
-    st.caption(
-        "点＝一只持仓标的，按其**所属行业**的九宫格状态定位（同格内环形错开，位置固定不随刷新跳动）。"
-        "点的颜色：🔴 浮盈 / 🟢 浮亏；点的大小：市值占比。"
-        "格子定位直接取自状态标签，不用原始 RS 分位反推——状态机含横截面闸门与斜率门槛的降级逻辑，"
-        "按分位反推会让点落错格子。"
-    )
 
     if not missing.empty:
         names = "、".join(
@@ -814,6 +804,41 @@ def _render_portfolio_grid(analysis: pd.DataFrame):
             f"⚠️ {len(missing)} 只标的未能关联行业状态，未在图中显示：{names}。"
             "可在上方「✏️ 修改标的元数据」里补填板块代码（881xxx）。"
         )
+
+
+def _render_portfolio_grid(analysis: pd.DataFrame):
+    """持仓行业九宫格分布（dual 并排对照 / 单版）。
+
+    并排对照（默认）：左 = 已确认（平滑后）｜ 右 = 原始·未防抖（观察版），两图同时显示。
+    点＝一只持仓标的，按所属行业九宫格状态定位，颜色🔴浮盈/🟢浮亏，大小＝市值。
+    """
+    st.subheader("持仓行业九宫格分布")
+    render_src_badge("derived", base=["user", "sector_state"])
+    if analysis is None or analysis.empty:
+        st.info("录入持仓后，这里会显示每只标的所属行业落在九宫格的哪个位置。")
+        return
+
+    has_raw = "raw_sector_state" in analysis.columns
+    if dual_mode() and has_raw:
+        st.caption(
+            "并排对照：左 = 已确认（平滑后，正式口径）｜ 右 = 原始·未防抖（观察版，不是交易依据）"
+            " ｜ 点＝一只持仓标的，按所属行业九宫格状态定位，颜色🔴浮盈/🟢浮亏，大小＝市值。"
+        )
+        c1, c2 = st.columns(2)
+        with c1:
+            _render_grid_scatter(analysis, "sector_state", "✅ 已确认（平滑后）")
+        with c2:
+            _render_grid_scatter(analysis, "raw_sector_state", "🔶 原始 · 未防抖")
+        return
+
+    # 单版：跟随全局口径
+    col = "raw_sector_state" if (use_raw_version() and has_raw) else "sector_state"
+    label = "原始 · 未防抖（观察版）" if col == "raw_sector_state" else "已确认（平滑后）"
+    st.caption(
+        f"当前口径：{label} ｜ 悬浮任一持仓点可看该格全部标的 ｜ 左侧栏可切换版本"
+        + (" ｜ 观察版仅供对照，不是交易依据" if col == "raw_sector_state" else "")
+    )
+    _render_grid_scatter(analysis, col, label)
 
 
 def _render_state_transitions(analysis: pd.DataFrame, n_changes: int = 3):

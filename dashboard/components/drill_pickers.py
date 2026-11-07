@@ -21,7 +21,9 @@ import pandas as pd
 import numpy as np
 import sys
 
-from dashboard.components.grid_version import use_raw_version, state_column
+from dashboard.components.grid_version import (
+    use_raw_version, state_column, dual_mode, get_grid_mode, CONFIRMED,
+)
 from model.opportunity import build_state_list_text
 import os
 
@@ -173,56 +175,43 @@ def detect_state_transitions(all_states_df, days_back=5, latest_only=False):
 # ============================================================
 # 可视化组件
 # ============================================================
-def render_state_grid_visual(all_states_df, highlight_state=None, use_raw=None):
-    """渲染 3×3 九宫格可视化。
+def _diff_states(df):
+    """返回两版计数不一致的格子集合（用于 dual 模式差异高亮）。"""
+    if df is None or "raw_state" not in getattr(df, "columns", []):
+        return set()
+    a = df["state"].value_counts().to_dict()
+    b = df["raw_state"].value_counts().to_dict()
+    diffs = set()
+    for s in set(a) | set(b):
+        if a.get(s, 0) != b.get(s, 0):
+            diffs.add(s)
+    return diffs
 
-    - 双版本：use_raw=None 时跟随全局 grid_version（默认「已确认」）；
-      显式传 True/False 可覆盖，供历史页/自检使用。
-    - hover：每个格子的 ``title`` 属性带上该状态下的板块名单。
-    - 差异角标：右上角数字 = 另一版相对当前版的板块数差；灰字是另一版计数。
-    - 缺 raw_state 列（旧快照）时自动降级为单版本，不显示差异。
+
+def _render_single_grid(df, col, title, highlight_state=None, diff_states=None):
+    """渲染单个版本的 3×3 九宫格（带 hover 板块名单）。
+
+    diff_states: 若提供，这些格子加橙色边框提示两版差异。
     """
     grid_states = GRID_LAYOUT
-    df = all_states_df
-    if use_raw is None:
-        use_raw = use_raw_version()
-    col = "raw_state" if (use_raw and df is not None
-                          and "raw_state" in df.columns) else "state"
-    other_col = "state" if col == "raw_state" else "raw_state"
-    has_other = (df is not None and other_col in df.columns)
-
-    state_counts, other_counts, names_map = {}, {}, {}
+    state_counts, names_map = {}, {}
     if df is not None and not df.empty:
         state_counts = df[col].value_counts().to_dict()
-        if has_other:
-            other_counts = df[other_col].value_counts().to_dict()
         name_field = "sector_name" if "sector_name" in df.columns else "sector_code"
         for st_name, grp in df.groupby(col):
             names_map[st_name] = grp[name_field].astype(str).tolist()
 
-    label = "原始 · 未防抖（观察版）" if col == "raw_state" else "已确认（平滑后）"
-    st.caption(
-        f"当前口径：{label} ｜ 悬浮格子可看板块列表"
-        + (" ｜ 右上角为另一版相对本版的差" if has_other else "")
-    )
-
+    st.markdown(f"**{title}**", unsafe_allow_html=True)
     rows_html = ""
     for row in grid_states:
         cells = ""
         for state in row:
             bg, text_color = STATE_COLORS.get(state, ("#ECEFF1", "#546E7A"))
             count = int(state_counts.get(state, 0))
-            other = int(other_counts.get(state, 0)) if has_other else count
-            delta = other - count
-            title = build_state_list_text(names_map.get(state, []), line_break="\n")
-            sup = (f'<sup style="color:#BA7517;font-size:11px;">{delta:+d}</sup>'
-                   if delta else "")
-            other_label = "已确认" if col == "raw_state" else "原始"
-            sub = f"{count} 个板块"
-            if has_other:
-                sub += f"<br><small>{other_label} {other}</small>"
+            title_attr = build_state_list_text(names_map.get(state, []), line_break="\n")
             prefix = "📍 " if state == highlight_state else ""
-
+            diff_border = (f"border:3px solid #E65100;"
+                           if (diff_states and state in diff_states) else "")
             if state == highlight_state:
                 style = (f"background:{bg};color:{text_color};padding:16px 12px;"
                          f"text-align:center;font-size:14px;font-weight:bold;"
@@ -231,9 +220,9 @@ def render_state_grid_visual(all_states_df, highlight_state=None, use_raw=None):
                 opacity = "0.5" if count == 0 else "0.8"
                 style = (f"background:{bg};color:{text_color};padding:12px 10px;"
                          f"text-align:center;font-size:13px;opacity:{opacity};"
-                         f"border-radius:4px;")
-            cells += (f'<td title="{title}" style="{style}">'
-                      f'{prefix}{state}{sup}<br><small>{sub}</small></td>')
+                         f"{diff_border}border-radius:4px;")
+            cells += (f'<td title="{title_attr}" style="{style}">'
+                      f'{prefix}{state}<br><small>{count} 个板块</small></td>')
         rows_html += f"<tr>{cells}</tr>"
 
     table_html = (
@@ -242,6 +231,53 @@ def render_state_grid_visual(all_states_df, highlight_state=None, use_raw=None):
         f'</table>'
     )
     st.markdown(table_html, unsafe_allow_html=True)
+
+
+def render_state_grid_visual(all_states_df, highlight_state=None, use_raw=None):
+    """渲染 3×3 九宫格可视化。
+
+    - **并排对照模式（默认）**：左右两张 3×3 同时显示「已确认」与「原始」两版，
+      差异格用橙色边框高亮，一眼看出两版不同。
+    - 单版模式（全局切到「只看已确认 / 只看原始」，或显式传 use_raw）：保持旧行为，
+      只显示一版。原始版带观察版免责标注。
+    - hover：每个格子的 ``title`` 属性带上该状态下的板块名单。
+    - 缺 raw_state 列（旧快照）时自动降级为单版本，不显示差异。
+    """
+    df = all_states_df
+    has_raw = df is not None and "raw_state" in getattr(df, "columns", [])
+
+    # 解析模式：use_raw=None 跟随全局；显式 True/False 覆盖（供历史页/自检）
+    if use_raw is None:
+        mode_dual = dual_mode()
+        force_raw = use_raw_version()
+        force_conf = (get_grid_mode() == CONFIRMED)
+    else:
+        mode_dual = False
+        force_raw = bool(use_raw)
+        force_conf = (not use_raw)
+
+    if mode_dual and has_raw:
+        diff_states = _diff_states(df)
+        st.caption(
+            "并排对照：左 = 已确认（平滑后，正式口径） ｜ 右 = 原始·未防抖（观察版，不是交易依据）"
+            " ｜ 悬浮格子看板块列表 ｜ 🟠 橙色边框格 = 两版计数不同"
+        )
+        c1, c2 = st.columns(2)
+        with c1:
+            _render_single_grid(df, "state", "✅ 已确认（平滑后）", highlight_state, diff_states)
+        with c2:
+            _render_single_grid(df, "raw_state", "🔶 原始 · 未防抖", highlight_state, diff_states)
+        return
+
+    if force_raw and has_raw:
+        _render_single_grid(df, "raw_state", "原始 · 未防抖（观察版）", highlight_state)
+        st.caption("观察版：零闸门、零平滑，含全部高位反抽，仅供对照，不是交易依据。")
+        return
+
+    # 默认 / 确认版 / 全局 confirmed
+    _render_single_grid(df, "state", "已确认（平滑后）", highlight_state)
+    if force_conf:
+        st.caption("当前仅显示「已确认（平滑后）」正式口径；原始观察版见并排对照模式。")
 
 
 # ============================================================
