@@ -34,6 +34,8 @@ from signal_tracker.performance import get_sector_signal_summary
 from ai.consensus import compute_sector_consensus
 from model.confirmation import arbitrate_sector
 from dashboard.components.data_source_badge import render_src_badge
+from dashboard.components.grid_version import state_column, version_label
+from model.opportunity import build_state_list_text
 
 # 状态颜色映射
 STATE_BG_COLORS = {
@@ -560,14 +562,34 @@ def _select_heatmap_state(state_label: str):
 
 
 def _render_heatmap_clickable(state_df: pd.DataFrame):
-    """渲染九宫格热力图及原生筛选按钮。
+    """渲染九宫格热力图及原生筛选按钮（跟随全局状态口径）。
 
     `components.html` 只能嵌入 iframe，无法向 Python 回传点击事件；因此每个格子
     使用 Streamlit 原生按钮触发筛选，确保云端与本地都可稳定联动板块详情。
+
+    双版本（与全站九宫格一致）：
+      - 按 state_column(state_df) 取当前版本列计数；另一版仅作灰字对照 + 差异角标。
+      - 格子 title 带该状态完整板块名单（hover 可看），格子里仍只列前 8 个。
+      - 切到「原始」时用虚线边框 + caption 明确标注观察版，避免误当交易依据。
     """
+    from html import escape as _esc  # 板块名进 HTML 前统一转义
+
     if state_df is None or state_df.empty:
         st.warning("暂无数据")
         return
+
+    col = state_column(state_df)
+    other_col = "state" if col == "raw_state" else "raw_state"
+    has_other = other_col in state_df.columns
+    other_counts = state_df[other_col].value_counts().to_dict() if has_other else {}
+    is_raw = col == "raw_state"
+
+    st.caption(
+        f"当前口径：{version_label()} ｜ 悬浮格子看完整板块名单"
+        + (" ｜ 灰字为另一版计数，角标为差值" if has_other else "")
+        + (" ｜ 观察版仅供对照，不是交易依据" if is_raw else "")
+        + " ｜ 板块详情与买卖信号固定用「已确认」口径"
+    )
 
     grid = [
         "①领涨减速", "②稳健上行", "③加速冲顶",
@@ -579,32 +601,43 @@ def _render_heatmap_clickable(state_df: pd.DataFrame):
     for row_start in range(0, len(grid), 3):
         columns = st.columns(3)
         for column, state_label in zip(columns, grid[row_start:row_start + 3]):
-            subset = state_df[state_df["state"] == state_label]
+            subset = state_df[state_df[col] == state_label]
             sectors = list(subset["sector_name"].values)
+            count = len(subset)
+            other = int(other_counts.get(state_label, count)) if has_other else count
+            delta = other - count
+            title = build_state_list_text(sectors, line_break="\n")
             color = STATE_COLORS.get(state_label, "#9E9E9E")
             emoji = STATE_EMOJI.get(state_label, "")
             signal = get_state_signal(state_label)
             signal_color = get_state_signal_color(state_label)
             bg = STATE_BG_COLORS.get(state_label, "background-color:#F5F5F5;")
             is_selected = state_label == selected_state
-            border = f"3px solid {color}" if is_selected else "1px solid #e0e0e0"
+            border = (f"3px solid {color}" if is_selected
+                      else "2px dashed #BA7517" if is_raw else "1px solid #e0e0e0")
             shadow = f"box-shadow:0 0 0 3px {color}33;" if is_selected else ""
             selected_badge = (
                 f'<span style="display:inline-block; margin-left:5px; padding:2px 7px; border-radius:9px; '
                 f'background:{color}; color:#fff; font-size:10px; font-weight:700;">当前筛选</span>'
                 if is_selected else ""
             )
-            sector_lines = "<br>".join(sectors[:8])
+            sector_lines = "<br>".join(_esc(str(s)) for s in sectors[:8])
             if len(sectors) > 8:
                 sector_lines += f"<br>...等{len(sectors)}个"
+            other_label = "已确认" if is_raw else "原始"
+            other_html = (f'<div style="color:#999;font-size:10px;">{other_label} {other}</div>'
+                          if has_other else "")
+            sup = (f'<sup style="color:#BA7517;font-size:11px;">{delta:+d}</sup>'
+                   if delta else "")
 
             with column:
                 st.markdown(
                     f"""
-                    <div style="{bg} min-height:178px; padding:12px; border:{border}; border-radius:8px; text-align:center; {shadow}">
-                      <div style="color:{color}; font-weight:700; font-size:14px;">{emoji} {state_label}{selected_badge}</div>
+                    <div title="{title}" style="{bg} min-height:178px; padding:12px; border:{border}; border-radius:8px; text-align:center; {shadow}">
+                      <div style="color:{color}; font-weight:700; font-size:14px;">{emoji} {state_label}{sup}{selected_badge}</div>
                       <span style="display:inline-block; margin:5px 0 6px; padding:1px 10px; border-radius:10px; color:#fff; font-size:12px; font-weight:700; background:{signal_color};">{signal}</span>
-                      <div style="color:{color}; font-size:22px; font-weight:700;">{len(subset)}</div>
+                      <div style="color:{color}; font-size:22px; font-weight:700;">{count}</div>
+                      {other_html}
                       <div style="color:#666; font-size:11px; line-height:1.45;">{sector_lines or '-'}</div>
                     </div>
                     """,
@@ -855,16 +888,18 @@ def render():
             st.caption("横轴：RS动量方向 | 纵轴：价格趋势方向　·　点击方块按状态筛选板块")
             _render_heatmap_clickable(state_df)
             selected_state = st.session_state.get("rotation_hm_state")
+            # 筛选列必须跟九宫格显示的版本一致，否则「看着A版筛出B版」
+            _state_col = state_column(state_df)
 
             if selected_state:
-                n = int((state_df["state"] == selected_state).sum())
-                st.info(f"已按「{selected_state}」筛选 · 共 {n} 个板块")
+                n = int((state_df[_state_col] == selected_state).sum())
+                st.info(f"已按「{selected_state}」筛选 · 共 {n} 个板块（{version_label()}）")
                 if st.button("清除状态筛选", key="rotation_hm_clear"):
                     st.session_state["rotation_hm_state"] = None
                     st.rerun()
 
             matching_df = (
-                state_df[state_df["state"] == selected_state].copy()
+                state_df[state_df[_state_col] == selected_state].copy()
                 if selected_state else state_df.copy()
             )
         else:
@@ -1318,7 +1353,7 @@ def _render_trend_tab(state_df, score_df):
             selection_mode="single", default="全部",
         )
         if sel_state and sel_state != "全部":
-            state_view = state_df[state_df["state"] == sel_state]
+            state_view = state_df[state_df[state_column(state_df)] == sel_state]
             if state_view.empty:
                 st.info(f"🟦 当前「{sel_state}」状态下暂无符合条件的板块，请选择其他状态或「全部」。")
                 return
@@ -1401,7 +1436,7 @@ def _render_trend_tab(state_df, score_df):
             srow = state_df[state_df["sector_code"] == chosen_code].iloc[0]
             chosen_trend = srow["trend"]
             chosen_badge = badge_map.get(chosen_code, 0)
-            chosen_state = srow["state"]
+            chosen_state = srow[state_column(state_df)]
 
         with colR:
             st.markdown(f"**{chosen_name}（{chosen_code}）**")
