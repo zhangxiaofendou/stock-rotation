@@ -403,7 +403,10 @@ def _mini_trend_chart(dates, closes, color: str, height: int = 150):
 
 
 def _render_signal_trends(state_df: pd.DataFrame):
-    """买入/持有信号行业走势（近 60 日）+ 上一轮上涨周期涨幅 >100% 的前 5 只个股。"""
+    """逐行业卡片：该行业近 60 日走势 + 该行业前 5 只「上一轮上涨周期翻倍」个股。
+
+    2026-11-08 用户要求：行业走势图与这个行业的 5 只个股**放在一起**，不再分成两个区块。
+    """
     if state_df is None or state_df.empty:
         return
 
@@ -412,73 +415,37 @@ def _render_signal_trends(state_df: pd.DataFrame):
     n_conf = sum(1 for s in sectors if s["source"] == "confirmed")
     n_raw = len(sectors) - n_conf
 
-    # ---------------- A. 买入 / 持有信号行业走势 ----------------
-    st.subheader("📈 买入 / 持有信号行业走势")
+    st.subheader("📈 买入 / 持有信号行业走势 + 该行业前 5 只翻倍股")
     render_src_badge("ths", "derived", base=["ths_kline"])
     st.caption(
         f"已确认版 **{n_conf}** 个　+　🔶 仅原始版（不与确认版重合）**{n_raw}** 个　·　"
         f"买入 = ⑥弱转强/⑨底背离，持有 = ②稳健上行　·　"
-        f"每图近 {TREND_WINDOW_DAYS} 个交易日收盘，红涨绿跌。"
+        f"每张卡：上方行业近 {TREND_WINDOW_DAYS} 日收盘，下方该行业前 {STOCK_CYCLE_TOP_N} 只"
+        f"「上一轮上涨周期涨幅 > {STOCK_CYCLE_MIN_GAIN:.0%}」的个股。"
     )
-
     if not sectors:
         st.info("当前两版都没有处于「买入 / 持有」状态的行业。")
-    else:
-        for start in range(0, len(sectors), 4):
-            cols = st.columns(4)
-            for col, sec in zip(cols, sectors[start:start + 4]):
-                with col:
-                    kline = load_sector_kline(sec["code"])
-                    tag = "🔶 仅原始版 · " if sec["source"] == "raw_only" else ""
-                    if kline is None or kline.empty or "close" not in kline.columns:
-                        st.caption(f"**{sec['name']}** · {tag}{sec['state']} · 暂无K线")
-                        continue
-                    win = kline.tail(TREND_WINDOW_DAYS)
-                    chg = (float(win["close"].iloc[-1]) / float(win["close"].iloc[0]) - 1.0
-                           if float(win["close"].iloc[0]) else 0.0)
-                    st.caption(f"**{sec['name']}** · {tag}{STATE_EMOJI.get(sec['state'], '')}{sec['state']} · "
-                               f"近{TREND_WINDOW_DAYS}日 **{chg * 100:+.1f}%**")
-                    st.plotly_chart(
-                        _mini_trend_chart(win["date"], win["close"],
-                                          "#E53935" if chg >= 0 else "#43A047"),
-                        width="stretch", key=f"sigtrend_{sec['code']}",
-                        config={"displayModeBar": False},
-                    )
-
-    # ---------------- B. 每个行业各自的前 5 只翻倍个股 ----------------
-    st.divider()
-    st.subheader(f"🚀 每个信号行业的前 {STOCK_CYCLE_TOP_N} 只翻倍股")
-    st.caption(
-        "筛选条件：该股**自己上一轮上涨周期**（ZigZag 低点→高点，20% 阈值过滤震荡）涨幅 "
-        f"> {STOCK_CYCLE_MIN_GAIN:.0%}；按周期涨幅降序，每个行业最多 5 只。"
-        "成分股口径为随仓库发布的离线行业映射（东财×申万合并，覆盖 90/90 个板块）。"
-    )
+        return
 
     cycles, cover = _scan_all_cycles()
     names = load_stock_names()
-
     if not cover.get("files"):
         st.info(
-            "个股日线数据尚未就绪（本地缓存为空）。\n\n"
-            "页面会自动在后台跑一次全市场个股日线抓取（约 5–8 分钟）；"
-            "也可点侧栏「🔄 手动刷新全部数据」立即触发，完成后刷新本页即可看到每个行业的榜单。"
+            "个股日线数据尚未就绪：下方行业走势可正常查看，个股榜单等后台全市场抓取完成后出现"
+            "（约 5–8 分钟）；也可点侧栏「🔄 手动刷新全部数据」立即触发。"
         )
-        return
-
-    if cover.get("index") is False:
+    elif cover.get("index") is False:
         st.info(
-            f"已抓到 **{cover['files']}** 只个股日线，但「上一轮上涨周期」索引还在后台生成中"
-            "（全市场约 1 分钟，页面不会在这里硬算以免卡住）。\n\n"
-            "请点侧栏「🔄 手动刷新全部数据」或稍后刷新本页。"
+            f"已抓到 **{cover['files']}** 只个股日线，周期索引还在后台生成中（约 1 分钟）；"
+            "行业走势可正常查看，个股榜单稍后刷新本页即可。"
         )
-        return
-
-    from data.build_stock_hist import full_market_universe
-    total_codes = len(full_market_universe())
-    st.caption(
-        f"已扫描个股日线 **{cover['files']}** / 全市场 **{total_codes}** 只（后台增量补齐中）· "
-        f"可判读周期 **{cover['with_cycle']}** 只 · 数据截至 **{cover['latest'] or '—'}**"
-    )
+    else:
+        from data.build_stock_hist import full_market_universe
+        total_codes = len(full_market_universe())
+        st.caption(
+            f"已扫描个股日线 **{cover['files']}** / 全市场 **{total_codes}** 只 · "
+            f"可判读周期 **{cover['with_cycle']}** 只 · 数据截至 **{cover['latest'] or '—'}**"
+        )
 
     mapping = offline_sector_components([s["code"] for s in sectors])
     for i, sec in enumerate(sectors):
@@ -488,17 +455,45 @@ def _render_signal_trends(state_df: pd.DataFrame):
         hits.sort(key=lambda x: float(x[1]["gain"]), reverse=True)
         hits = hits[:STOCK_CYCLE_TOP_N]
         scanned = sum(1 for c in comps if c in cycles)
+
+        kline = load_sector_kline(sec["code"])
+        win = None
+        chg = 0.0
+        if kline is not None and not kline.empty and "close" in kline.columns:
+            win = kline.tail(TREND_WINDOW_DAYS)
+            if float(win["close"].iloc[0]):
+                chg = float(win["close"].iloc[-1]) / float(win["close"].iloc[0]) - 1.0
+
         tag = "🔶 仅原始版 · " if sec["source"] == "raw_only" else ""
         label = (f"{tag}{sec['name']} · {STATE_EMOJI.get(sec['state'], '')}{sec['state']} · "
-                 f"翻倍股 {len(hits)} 只（已扫描 {scanned}/{len(comps)} 只成分股）")
-        with st.expander(label, expanded=(i < 2 and bool(hits))):
+                 f"近{TREND_WINDOW_DAYS}日 {chg * 100:+.1f}% · 翻倍股 {len(hits)} 只")
+
+        with st.expander(label, expanded=(i < 3)):
+            # 上半：行业自身走势
+            st.caption(f"**行业指数** · {sec['name']} · 近 {TREND_WINDOW_DAYS} 个交易日收盘")
+            if win is None:
+                st.caption("暂无行业K线")
+            else:
+                st.plotly_chart(
+                    _mini_trend_chart(win["date"], win["close"],
+                                      "#E53935" if chg >= 0 else "#43A047", height=130),
+                    width="stretch", key=f"sigtrend_{sec['code']}",
+                    config={"displayModeBar": False},
+                )
+
+            st.divider()
+
+            # 下半：该行业前 5 只翻倍个股（与上图同卡）
+            st.caption(
+                f"**该行业前 {STOCK_CYCLE_TOP_N} 只翻倍股** · 个股自己上一轮上涨周期涨幅 "
+                f"> {STOCK_CYCLE_MIN_GAIN:.0%} · 已扫描 {scanned}/{len(comps)} 只成分股"
+            )
             if not comps:
                 st.caption("该板块暂无离线成分股映射。")
                 continue
             if not hits:
                 st.caption(
-                    f"已扫描的 {scanned} 只成分股中，没有「上一轮上涨周期涨幅 "
-                    f"> {STOCK_CYCLE_MIN_GAIN:.0%}」的标的；随后台继续补齐会自动更新。"
+                    "暂无符合条件的个股（或周期索引仍在生成中）；随后台补齐会自动更新。"
                 )
                 continue
             cols = st.columns(STOCK_CYCLE_TOP_N)
@@ -521,7 +516,8 @@ def _render_signal_trends(state_df: pd.DataFrame):
                     st.caption(f"区间 {len(seg)} 个交易日")
                     st.plotly_chart(
                         _mini_trend_chart(seg["date"], seg["close"],
-                                          "#E53935" if float(cyc["gain"]) >= 0 else "#43A047"),
+                                          "#E53935" if float(cyc["gain"]) >= 0 else "#43A047",
+                                          height=130),
                         width="stretch", key=f"cyc_{sec['code']}_{code}",
                         config={"displayModeBar": False},
                     )

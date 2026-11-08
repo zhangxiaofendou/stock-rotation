@@ -163,11 +163,24 @@ def _stub_streamlit():
 
 def test_render(tmp: str):
     st = _stub_streamlit()
-    caps, figs = [], []
+    caps, figs, labels, card_fig_counts = [], [], [], []
+
+    class _TrackedCard:
+        """记录每张行业卡片里画了几张图，用于验证行业图与个股图确实在同一卡内。"""
+        def __enter__(self):
+            self._start = len(figs)
+            return self
+
+        def __exit__(self, *exc):
+            card_fig_counts.append(len(figs) - self._start)
+            return False
+
     st.caption.side_effect = lambda t="", *a, **k: caps.append(str(t))
     st.subheader.side_effect = lambda t, *a, **k: caps.append("##" + str(t))
-    st.info.side_effect = lambda t, *a, **k: caps.append("INFO:" + str(t))
+    st.info.side_effect = lambda t="", *a, **k: caps.append("INFO:" + str(t))
     st.plotly_chart.side_effect = lambda fig, *a, **k: figs.append(fig)
+    st.expander.side_effect = lambda label=None, **kw: (
+        labels.append(str(label)), _TrackedCard())[1]
     sys.modules["streamlit"] = st
 
     import importlib
@@ -208,12 +221,18 @@ def test_render(tmp: str):
         print(f"       渲染异常: {type(e).__name__}: {e}")
     text = "\n".join(caps)
     check("页面渲染不抛异常", ok, "")
-    check("出现「买入/持有信号行业走势」区块", "买入 / 持有信号行业走势" in text, "")
+    check("出现合并后的区块标题（行业走势 + 该行业前5只）",
+          "买入 / 持有信号行业走势 + 该行业前 5 只翻倍股" in text, "")
     check("买入/持有行业被列出（铁路公路/软件开发/银行）",
           all(k in text for k in ("铁路公路", "软件开发", "银行")), "")
     check("原始版独有的买入行业也进图（种植业与林业）", "种植业与林业" in text, "")
     check("原始版独有行业带「仅原始版」标注", "仅原始版" in text, "")
-    check("出现「每个信号行业的前 5 只翻倍股」区块", "每个信号行业的前 5 只" in text, "")
+    check("卡片标题含近60日涨幅与翻倍股数",
+          any("近60日" in l and "翻倍股" in l for l in labels),
+          labels[0][:100] if labels else "无卡片")
+    check("行业图与该行业个股图放在同一张卡（>=4 张图/卡）",
+          bool(card_fig_counts) and max(card_fig_counts) >= 4,
+          f"各卡图数 {card_fig_counts}")
     check("每个行业只列 >100% 的三只，60%/40% 被排除",
           all(k in text for k in ("翻倍甲", "翻倍乙", "翻倍丙"))
           and "半倍丁" not in text and "小涨戊" not in text, "")
