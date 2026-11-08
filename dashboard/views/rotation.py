@@ -1,7 +1,7 @@
 """
 板块轮动监控页面（核心页面）
 ===========================
-展示九宫格热力图、板块强弱排行、板块卡片。
+页签：九宫格热力图（并排双版 + 点击格子按状态筛选）、趋势验证（板块趋势对照 + K线）。
 """
 
 import streamlit as st
@@ -16,9 +16,7 @@ from data.storage.parquet_store import ParquetStore
 from data.storage.sqlite_store import SQLiteStore
 from model.state_machine import StateMachine
 from model.scoring import SectorScoring
-from model.transition import TransitionRules
 from model.mirror_pair import MirrorPair
-from config.sector_map import get_sector_name
 from config.settings import PARQUET_DIR
 from dashboard.components.state_card import (
     STATE_COLORS, STATE_EMOJI,
@@ -26,14 +24,10 @@ from dashboard.components.state_card import (
 )
 # 「按状态切换筛选」维度已整块移除（2026-11-08），本页不再需要 drill_pickers。
 from dashboard.components.nav_state import persistent_tabs
-from signal_tracker.performance import get_sector_signal_summary
 from ai.consensus import compute_sector_consensus
 from model.confirmation import arbitrate_sector
 from dashboard.components.data_source_badge import render_src_badge
-from dashboard.components.grid_version import (
-    state_column, version_label, dual_mode, get_grid_mode,
-    use_raw_version, CONFIRMED,
-)
+from dashboard.components.grid_version import state_column, version_label, dual_mode
 from model.opportunity import build_state_list_text
 
 # 状态颜色映射
@@ -106,64 +100,6 @@ def load_mirror_confirmation(sector_code: str, sector_state: str):
         return {"available": False, "is_valid": False, "mirror_code": None, "confidence": 0.0}
 
 
-def _render_confirmation_risk_panel(selected_code: str, sector_state: str, score_row: pd.Series | None):
-    """展示不参与主评分的辅助确认与风险信息。"""
-    st.subheader("确认与风险因子")
-    render_src_badge("em", "derived", base=["ths_kline", "em_flow"])
-    st.caption("以下因子用于解释和风险提示，不改变九宫格状态、综合评分或原有操作建议。")
-
-    crowding_score = score_row.get("crowding_score") if score_row is not None else None
-    crowding_label, crowding_color, crowding_note = _get_crowding_assessment(crowding_score)
-    mirror = load_mirror_confirmation(selected_code, sector_state)
-
-    col1, col2 = st.columns(2)
-    with col1:
-        if crowding_score is None or pd.isna(crowding_score):
-            st.metric("拥挤度", "N/A")
-        else:
-            st.metric("拥挤度", f"{float(crowding_score):.1f}/100")
-        st.markdown(
-            f"<span style='font-weight:700;color:{crowding_color};'>● {crowding_label}</span>",
-            unsafe_allow_html=True,
-        )
-        st.caption(crowding_note)
-
-    with col2:
-        if not mirror["available"]:
-            st.metric("镜像确认", "暂不可用")
-            st.caption("镜像数据暂不可用，不对当前状态做任何推断。")
-        elif mirror["mirror_code"]:
-            mirror_name = get_sector_name(mirror["mirror_code"])
-            st.metric("镜像确认", "已确认" if mirror["is_valid"] else "未确认")
-            st.caption(f"同组对立状态：{mirror_name}（置信度 {mirror['confidence']:.0%}）")
-        elif sector_state in {"④强转弱", "⑥弱转强", "③加速冲顶", "⑦持续杀跌"}:
-            st.metric("镜像确认", "未发现")
-            st.caption("当前为可验证状态，但关联组内未发现对立状态板块。")
-        else:
-            st.metric("镜像确认", "不适用")
-            st.caption("该状态不属于镜像交叉验证范围。")
-
-    # ---- 资金流 + 分化度（每日管线落盘，PRD §5.6.2 确认因子）----
-    _render_flow_divergence_rows(selected_code)
-
-    # ---- 信号仲裁横幅（九宫格 + 资金流 + 研报 三路仲裁）----
-    _render_arbitration_banner(selected_code, sector_state)
-
-    # ---- AI：研报/新闻共识（纯规则，PRD §7.4 / §5.6.5）----
-    _render_research_consensus_card(selected_code)
-
-    with st.expander("指标口径与当前缺口"):
-        st.markdown(
-            "- **拥挤度**：成交额分位（60%）与成交量分位（40%）的近 250 个交易日加权结果。\n"
-            "- **镜像确认**：只在关联板块组内检查 ④↔⑥、③↔⑦ 的对立状态。\n"
-            "- **资金流 / 分化度**：来自每日管线落盘的 `sector_fund_flow` / `sector_divergence` 表；"
-            "离线/未更新时显示「暂无」，不臆造中性值。\n"
-            "- **研报/新闻共识**：评级上调潮、目标价上调幅度、覆盖券商数变化、评级分歧度，"
-            "由 `research_reports` 结构化存储的研报经纯规则计算（每条结论可追溯原文）；"
-            "无研报数据时显示「暂无」。\n"
-            "- **信号仲裁**：九宫格 × 资金流 × 研报 三路信号仲裁，仅做确认/降级/否决，"
-            "不改变九宫格状态或综合评分。"
-        )
 
 
 def _render_flow_divergence_rows(selected_code: str):
@@ -324,29 +260,6 @@ def _render_research_consensus_card(sector_code: str):
                 st.markdown(f"[原文链接]({ev['source_url']})")
 
 
-def _render_score_breakdown(score_row: pd.Series):
-    """渲染综合评分明细：4 个维度分值 + 综合评分 + 各维度权重。
-
-    参数:
-        score_row: score_df 中某板块的一行（含 score / rs_cross_score /
-                   mom_cross_score / rs_position_score / rs_momentum_score）
-    """
-    st.subheader("综合评分明细")
-    render_src_badge("derived", base=["ths_kline", "em_flow", "seed"])
-    st.caption(SCORE_WEIGHT_NOTE)
-
-    score = score_row.get("score")
-    if pd.notna(score):
-        st.markdown(f"### 综合评分：{score:.1f}")
-    else:
-        st.markdown("### 综合评分：N/A")
-
-    cols = st.columns(4)
-    for (label, key, w), c in zip(SCORE_DIM_LABELS, cols):
-        with c:
-            val = score_row.get(key)
-            st.metric(label, f"{val:.1f}" if pd.notna(val) else "N/A")
-            st.caption(f"权重 {w:.0%}")
 
 
 @st.cache_resource
@@ -686,165 +599,16 @@ def _render_heatmap_clickable(state_df: pd.DataFrame):
     _render_single_heatmap(state_df, "state", "已确认（平滑后）", False, selected_state)
 
 
-@st.cache_data(ttl=86400)
-def load_sector_state_series(sector_code: str):
-    """加载板块历史状态序列（独立缓存）"""
-    sm, _ = get_models()
-    return sm.calc_state_series(sector_code)
 
 
-@st.cache_data(ttl=86400)
-def load_sector_rs(sector_code: str):
-    """加载板块RS数据"""
-    rs_dir = os.path.join(str(PARQUET_DIR), "indicators", "rs")
-    safe_code = sector_code.replace(".", "_")
-    rs_path = os.path.join(rs_dir, f"{safe_code}.parquet")
-
-    if not os.path.exists(rs_path):
-        return None
-
-    df = pd.read_parquet(rs_path)
-    if "date" in df.columns:
-        df["date"] = pd.to_datetime(df["date"])
-    return df.sort_values("date").reset_index(drop=True)
 
 
-def _render_rs_chart(rs_df: pd.DataFrame):
-    """渲染RS走势图"""
-    import plotly.graph_objects as go  # 懒加载:plotly ~10MB,仅在使用此函数时加载
-    if rs_df is None or rs_df.empty:
-        st.warning("暂无RS数据")
-        return
-    if "rs_percentile" not in rs_df.columns:
-        st.warning("暂无RS分位数据")
-        return
-
-    plot_df = rs_df.tail(250).copy()
-
-    fig = go.Figure()
-    fig.add_trace(
-        go.Scatter(
-            x=list(plot_df["date"]) + list(plot_df["date"])[::-1],
-            y=[0] * len(plot_df) + [100] * len(plot_df),
-            fill="toself",
-            fillcolor="rgba(200,200,200,0.1)",
-            line={"width": 0},
-            name="全范围",
-            showlegend=False,
-        )
-    )
-    fig.add_trace(
-        go.Scatter(
-            x=plot_df["date"],
-            y=plot_df["rs_percentile"],
-            mode="lines",
-            name="RS分位",
-            line={"color": "#4CAF50", "width": 2},
-            fill="tozeroy",
-            fillcolor="rgba(76,175,80,0.1)",
-        )
-    )
-    fig.add_hline(y=70, line_dash="dash", line_color="#FF9800", annotation_text="70%")
-    fig.add_hline(y=30, line_dash="dash", line_color="#FF9800", annotation_text="30%")
-    fig.add_hline(y=50, line_dash="dot", line_color="#9E9E9E")
-
-    fig.update_layout(
-        title="RS相对强弱走势",
-        height=400,
-        margin={"l": 10, "r": 10, "t": 40, "b": 10},
-        yaxis={"range": [0, 100], "title": "RS分位数 (%)"},
-        hovermode="x unified",
-    )
-    st.plotly_chart(fig, width="stretch")
 
 
-def _render_rs_momentum_chart(rs_df: pd.DataFrame):
-    """渲染RS动量图"""
-    import plotly.graph_objects as go  # 懒加载:plotly ~10MB,仅在使用此函数时加载
-    if rs_df is None or rs_df.empty or "rs_momentum_percentile" not in rs_df.columns:
-        st.warning("暂无RS动量数据")
-        return
-
-    plot_df = rs_df.tail(250).copy()
-
-    fig = go.Figure()
-    fig.add_trace(
-        go.Scatter(
-            x=plot_df["date"],
-            y=plot_df["rs_momentum_percentile"],
-            mode="lines",
-            name="RS动量分位",
-            line={"color": "#2196F3", "width": 2},
-            fill="tozeroy",
-            fillcolor="rgba(33,150,243,0.1)",
-        )
-    )
-    fig.add_hline(y=70, line_dash="dash", line_color="#FF9800", annotation_text="70% 增强")
-    fig.add_hline(y=30, line_dash="dash", line_color="#FF9800", annotation_text="30% 减弱")
-    fig.add_hline(y=50, line_dash="dot", line_color="#9E9E9E")
-
-    fig.update_layout(
-        title="RS动量分位数走势",
-        height=400,
-        margin={"l": 10, "r": 10, "t": 40, "b": 10},
-        yaxis={"range": [0, 100], "title": "RS动量分位数 (%)"},
-        hovermode="x unified",
-    )
-    st.plotly_chart(fig, width="stretch")
 
 
-def _render_state_history(state_series: pd.DataFrame):
-    """渲染状态历史（最近20天）"""
-    import plotly.graph_objects as go  # 懒加载:plotly ~10MB,仅在使用此函数时加载
-    if state_series is None or state_series.empty:
-        st.warning("暂无状态历史数据")
-        return
-
-    recent = state_series.tail(20).copy()
-
-    labels = []
-    for _, row in recent.iterrows():
-        date_str = row["date"].strftime("%m-%d") if hasattr(row["date"], "strftime") else str(row["date"])[-5:]
-        state_str = row["state"]
-        labels.append(f"{date_str}\n{state_str}")
-
-    colors = [STATE_COLORS.get(s, "#9E9E9E") for s in recent["state"]]
-
-    fig = go.Figure()
-    fig.add_trace(
-        go.Bar(
-            x=list(range(len(recent))),
-            y=[1] * len(recent),
-            marker_color=colors,
-            text=labels,
-            textposition="auto",
-            textfont={"size": 10},
-            hovertext=[
-                f"{row['date'].strftime('%Y-%m-%d')}: {row['state']}<br>趋势: {row['trend']}<br>RS动量: {row['rs_momentum_percentile']:.1f}%"
-                if hasattr(row["date"], "strftime")
-                else f"{row['date']}: {row['state']}"
-                for _, row in recent.iterrows()
-            ],
-            hoverinfo="text",
-        )
-    )
-
-    fig.update_layout(
-        title="最近20天状态变化",
-        height=200,
-        margin={"l": 10, "r": 10, "t": 40, "b": 10},
-        xaxis={"showticklabels": False},
-        yaxis={"showticklabels": False, "range": [0, 2]},
-        showlegend=False,
-    )
-    st.plotly_chart(fig, width="stretch")
 
 
-def _get_suggestion(state: str, prev_state: str) -> str:
-    """根据状态变化获取操作建议"""
-    rules = TransitionRules()
-    action, logic = rules.get_transition_action(prev_state, state)
-    return f"{action}: {logic}"
 
 
 def render():
@@ -907,186 +671,25 @@ def render():
                 st.rerun()
 
         # 2026-11-08 用户要求：本页签下方的行业下拉、板块详情、个股下钻全部删除。
-        # 如需恢复，从 git 历史取回该段即可，_render_sector_detail() 仍保留在模块内未被调用。
+        # 相关渲染函数已一并移除；如需恢复请从 git 历史（commit 6ce6909 之前）取回。
 
     # ================================================================
-    # 受控 Tab 分发（九宫格热力图已合并板块详情）
+    # 受控 Tab 分发
     # ================================================================
     # 防御：persistent_tabs 在极端情况下可能返回 None/非法值，
     # 归一化到首个页签，避免内容区整片空白（无报错、极难排查）。
     if active_tab not in ROTATION_TABS:
         active_tab = ROTATION_TABS[0]
 
-    if active_tab == "九宫格热力图":
-        _render_heatmap_tab(state_df, score_df)
-    elif active_tab == "趋势验证":
+    if active_tab == "趋势验证":
         _render_trend_tab(state_df, score_df)
     else:
         _render_heatmap_tab(state_df, score_df)
 
-        # ================================================================
-        # Tab 2: 板块详情（原独立页面迁入，替换板块卡片）
-        # ================================================================
-@st.cache_data(ttl=3600)
-def _load_sector_perf():
-    """加载信号后续表现账本（内存缓存，供板块详情摘要复用）。"""
-    try:
-        return SQLiteStore().get_signal_performance()
-    except Exception:
-        return None
 
-
-def _fmt_pct_safe(value, digits: int = 1) -> str:
-    if value is None or (isinstance(value, float) and pd.isna(value)):
-        return "—"
-    return f"{value * 100:.{digits}f}%"
-
-
-def _render_sector_signal_summary(sector_code: str):
-    """回显该行业作为信号源的历史后验表现，并跳转信号绩效页。"""
-    perf = _load_sector_perf()
-    if perf is None or perf.empty:
-        return
-    try:
-        summary = get_sector_signal_summary(sector_code, perf_df=perf)
-    except Exception:
-        return
-    if not summary.get("has_data"):
-        return
-    st.subheader("📈 信号绩效摘要（历史后验）")
-    st.caption("该行业历史信号发出后的实际表现，仅供参考；完整明细与失效预警见「信号绩效」页。")
-    wr = summary["win_rate"]
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("历史信号数", f"{summary['samples']}")
-    c2.metric("胜率", f"{wr * 100:.1f}%" if wr is not None else "—")
-    c3.metric("成功/失败", f"{summary['success']}/{summary['failure']}")
-    c4.metric("平均20日收益", _fmt_pct_safe(summary["avg_return_t20"]))
-    by_to = summary.get("by_to_state")
-    if by_to is not None and not by_to.empty:
-        disp = by_to.copy()
-        disp["胜率"] = disp["win_rate"].map(lambda x: f"{x * 100:.1f}%" if pd.notna(x) else "—")
-        disp["平均20日收益"] = disp["avg_return_t20"].map(lambda x: f"{x * 100:.1f}%" if pd.notna(x) else "—")
-        disp = disp.rename(columns={
-            "to_state": "进入状态", "samples": "样本", "success": "成功",
-            "failure": "失败", "neutral": "中性",
-        })
-        st.dataframe(
-            disp[["进入状态", "样本", "成功", "失败", "中性", "胜率", "平均20日收益"]],
-            hide_index=True, width="stretch",
-        )
-    if st.button("前往信号绩效页 →", key=f"goto_perf_{sector_code}"):
-        st.query_params["page"] = "信号绩效"
-        st.rerun()
-
-
-def _render_sector_detail(state_df, score_df, selected_code):
-    """渲染选中板块的详情（当前状态卡片 + K线/RS/RS动量 + 状态历史）。
-
-    由原「板块详情」页签内容合并而来，现由「九宫格热力图」页签在选中
-    具体板块后调用。
-    """
-
-    sector_name = get_sector_name(selected_code)
-
-    # 加载详情数据
-    with st.spinner(f"加载 {sector_name} 数据..."):
-        kline_df = load_sector_kline(selected_code)
-        rs_df = load_sector_rs(selected_code)
-        state_series = load_sector_state_series(selected_code)
-
-    # ================================================================
-    # 当前状态卡片
-    # ================================================================
-    st.subheader("当前状态")
-    render_src_badge("derived", base=["ths_kline", "em_flow"])
-
-    sector_info = state_df[state_df["sector_code"] == selected_code]
-    if not sector_info.empty:
-        info = sector_info.iloc[0]
-
-        # 获取评分明细（复用排行数据，避免重复计算）
-        _detail_score_row = None
-        if score_df is not None:
-            _srow = score_df[score_df["sector_code"] == selected_code]
-            if not _srow.empty:
-                _detail_score_row = _srow.iloc[0]
-
-        # 获取前一状态和建议
-        prev_state = "⑤中性震荡"
-        suggestion = None
-        if state_series is not None and len(state_series) >= 2:
-            prev_state = state_series.iloc[-2]["state"]
-            try:
-                suggestion = _get_suggestion(info["state"], prev_state)
-            except Exception:
-                pass
-
-        # 当前状态仅展示状态判断信息；评分与 RS 分值统一在下方评分明细呈现。
-        col1, col2, col3 = st.columns([2, 1, 2])
-        with col1:
-            color = STATE_COLORS.get(info["state"], "#9E9E9E")
-            st.markdown(
-                f"<h1 style='color:{color};margin:0;'>{STATE_EMOJI.get(info['state'], '')} {info['state']}</h1>",
-                unsafe_allow_html=True,
-            )
-        with col2:
-            st.metric("价格趋势", info["trend"])
-        with col3:
-            st.metric("前一日状态", prev_state)
-            if suggestion:
-                st.info(suggestion)
-
-        # 评分明细：4 维度分值 + 综合评分 + 权重
-        if _detail_score_row is not None:
-            _render_score_breakdown(_detail_score_row)
-
-        # 辅助确认与风险：仅解释主信号，不改变九宫格和评分口径。
-        _render_confirmation_risk_panel(selected_code, info["state"], _detail_score_row)
-
-        # 信号绩效摘要：仅回显该行业作为信号源的历史后验表现，不重算状态机。
-        _render_sector_signal_summary(selected_code)
-
-    # ================================================================
-    # K线图
-    # ================================================================
-    st.subheader("K线图")
-    render_src_badge("ths")
-    _render_kline_chart(kline_df, sector_name)
-
-    # ================================================================
-    # RS走势图
-    # ================================================================
-    st.subheader("RS走势")
-    render_src_badge("derived", base=["ths_kline"])
-    _render_rs_chart(rs_df)
-
-    # ================================================================
-    # RS动量图
-    # ================================================================
-    st.subheader("RS动量")
-    render_src_badge("derived", base=["ths_kline"])
-    _render_rs_momentum_chart(rs_df)
-
-    # ================================================================
-    # 状态历史
-    # ================================================================
-    st.subheader("状态历史")
-    render_src_badge("derived", base=["ths_kline", "history"])
-    _render_state_history(state_series)
-
-    # 状态序列表格
-    if state_series is not None and not state_series.empty:
-        with st.expander("查看完整状态序列"):
-            display_series = state_series.tail(60).copy()
-            display_series["date"] = display_series["date"].apply(
-                lambda d: d.strftime("%Y-%m-%d") if hasattr(d, "strftime") else str(d)
-            )
-            display_series = display_series.sort_values("date", ascending=False)
-            st.dataframe(display_series, width="stretch", hide_index=True)
-
-    # ================================================================
-    # 趋势验证页签（板块趋势对照 + 250日K线）
-    # ================================================================
+# ================================================================
+# 趋势验证页签辅助（RS 序列 / 横截面 / 评分计算过程）
+# ================================================================
 @st.cache_data(ttl=3600)
 def _load_rs_series_for_detail(sector_code: str, version: int = CACHE_VERSION):
     """读取板块 RS 指标序列（用于展示评分详细计算过程）。"""

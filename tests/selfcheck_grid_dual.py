@@ -301,8 +301,10 @@ def main():
     check("st.pills 状态筛选跟版本",
           "state_df[state_column(state_df)] == sel_state" in rsrc, "")
     check("详情徽标状态跟版本", "srow[state_column(state_df)]" in rsrc, "")
-    check("板块详情/买卖信号仍固定正式口径",
-          "info['state']" in rsrc or 'info["state"]' in rsrc, "")
+    # 板块详情随个股下钻一并删除（2026-11-08）；正式口径改为守趋势验证页的交易信号
+    check("趋势验证页交易信号仍按确认版口径",
+          "chosen_state = srow[state_column(state_df)]" in rsrc
+          and "get_state_signal(chosen_state)" in rsrc, "")
     # 2026-11-08 用户要求：热力图页签「选择行业查看板块与个股详情」及其下内容全部删除
     check("行业选择/板块详情/个股下钻已从热力图页签移除",
           "选择行业查看板块与个股详情" not in rsrc

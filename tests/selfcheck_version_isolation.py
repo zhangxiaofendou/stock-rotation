@@ -178,14 +178,16 @@ def main():
     check("机会版说明零闸门零动作",
           "零闸门" in OPPORTUNITY_TRACK_NOTE and "不产生任何交易动作" in OPPORTUNITY_TRACK_NOTE, "")
 
-    # ---- 6. 页面 / 文案 ----
+    # ---- 6. 展示层 / 死代码 ----
     print("\n[6] 展示层")
-    from dashboard.views import stock_drill as sd
-    ssrc = inspect.getsource(sd)
-    check("正式信号区调用确认版建仓闸门",
-          "build_gate_label(" in ssrc and "TRACK_CONFIRMED" in ssrc, "")
-    check("待确认区标注机会版零闸门说明",
-          "OPPORTUNITY_TRACK_NOTE" in ssrc, "")
+    # 个股下钻页面已按用户要求删除（2026-11-08），闸门只作用于确认版这一点
+    # 已改在 selfcheck_dual_track [4] 以模型层行为断言覆盖，此处只守「无残留」。
+    import importlib.util as _ilu
+    try:
+        _sd_spec = _ilu.find_spec("dashboard.views.stock_drill")
+    except Exception:  # noqa: BLE001
+        _sd_spec = None
+    check("个股下钻页面已删除（无死代码残留）", _sd_spec is None, "")
     check("转正式率更新为长周期 45.4%", "45.4%" in CONVERSION_HINT, "")
     check("文案声明旧 52.8% 已失效", "不再沿用旧口径的 52.8%" in CONVERSION_HINT, "")
     from dashboard.components import grid_version as gv

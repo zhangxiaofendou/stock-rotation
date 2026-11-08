@@ -3,8 +3,10 @@
 验证 2026-11-06 深夜新增：
   - model/state_machine.py 只读输出列 raw_state / pending_days
   - model/opportunity.py 互斥分层（绝不合并）
-  - dashboard/views/stock_drill.py 信号扫描区两个独立分区 + 确认进度
   - 判定规则、闸门、平滑窗口完全未变
+
+注：原 [4]「页面渲染」段随 `dashboard/views/stock_drill.py` 于 2026-11-08 用户
+要求删除该页面而一并移除；双轨分层的校验全部在数据/纯函数层（[1]~[3]）。
 
 运行：python tests/selfcheck_dual_track.py
 退出码 0 = 全 PASS，非 0 = 有 FAIL。无 pytest 依赖。
@@ -12,7 +14,6 @@
 import sys
 import os
 import inspect
-from unittest.mock import MagicMock
 
 import pandas as pd
 
@@ -30,22 +31,6 @@ def check(name, cond, detail=""):
     else:
         FAIL.append(name)
         print(f"  FAIL  {name}  {detail}")
-
-
-def make_render_states():
-    """渲染测试用的状态横截面。防假绿时可被外部替换成「无 raw_state 的旧快照」。"""
-    return pd.DataFrame([
-        {"sector_code": "881101", "sector_name": "确认板块A", "state": "⑨底背离",
-         "raw_state": "⑨底背离", "pending_days": 0, "rs_momentum_percentile": 80.0},
-        {"sector_code": "881102", "sector_name": "待确认板块B", "state": "⑧下跌中继",
-         "raw_state": "⑥弱转强", "pending_days": 1, "rs_momentum_percentile": 75.0},
-        {"sector_code": "881103", "sector_name": "待确认板块C", "state": "⑧下跌中继",
-         "raw_state": "⑨底背离", "pending_days": 2, "rs_momentum_percentile": 72.0},
-        {"sector_code": "881104", "sector_name": "卖出板块D", "state": "⑦持续杀跌",
-         "raw_state": "⑦持续杀跌", "pending_days": 0, "rs_momentum_percentile": 20.0},
-        {"sector_code": "881105", "sector_name": "同状态E", "state": "⑤中性震荡",
-         "raw_state": "⑤中性震荡", "pending_days": 0, "rs_momentum_percentile": 50.0},
-    ])
 
 
 def main():
@@ -133,41 +118,22 @@ def main():
               f"正式 {len(c2)} / 待确认 {len(p2)}")
         check("正式信号数量不受双轨影响（>0）", len(c2) > 0, f"{len(c2)} 个")
 
-    # ---- 4. 页面渲染（mock streamlit，验证两个独立分区）----
-    print("\n[4] 页面渲染")
-    from dashboard.views import stock_drill as sd
-    states = make_render_states()
-    captions = []
-    marks = []
-    st_mock = MagicMock()
-    st_mock.columns.side_effect = lambda n, **kw: [
-        MagicMock() for _ in range(n if isinstance(n, int) else len(n))]
-    st_mock.caption.side_effect = lambda t, *a, **kw: captions.append(str(t))
-    st_mock.markdown.side_effect = lambda t, *a, **kw: marks.append(str(t))
-    st_mock.session_state = {}
-    o_st, o_load, o_detect = sd.st, sd.load_all_sector_states, sd.detect_state_transitions
-    rendered = True
-    try:
-        sd.st = st_mock
-        sd.load_all_sector_states = lambda: states
-        sd.detect_state_transitions = lambda df, days_back=3: pd.DataFrame()
-        sd._render_same_state_sectors("⑤中性震荡", "881999")
-    except Exception as e:  # noqa: BLE001
-        rendered = False
-        print(f"       渲染异常: {type(e).__name__}: {e}")
-    finally:
-        sd.st, sd.load_all_sector_states, sd.detect_state_transitions = o_st, o_load, o_detect
-
-    check("_render_same_state_sectors 不抛异常", rendered, "")
-    text = "\n".join(captions + marks)
-    check("正式「买入信号板块」区仍在", "买入信号板块" in text, "")
-    check("新增「待确认机会」区", "待确认机会" in text, "")
-    check("两区独立（文案明确不合并）", "独立于上方" in text, "")
-    check("待确认板块 B/C 都出现在页面",
-          "待确认板块B" in text and "待确认板块C" in text, "")
-    check("显示确认进度（已等待天数）", "已等待" in text or "今日刚进入" in text, "")
-    check("显示长周期转正式率说明（零闸门新口径 45.4%）", "45.4%" in text, "")
-    check("正式信号板块 A 仍在页面", "确认板块A" in text, "")
+    # ---- 4. 机会版零动作硬约束（原页面渲染段随 stock_drill.py 删除，改测模型层）----
+    print("\n[4] 建仓闸门只作用于确认版")
+    from model.build_gate import (
+        evaluate_build_gate, TRACK_CONFIRMED, TRACK_OPPORTUNITY,
+        NINE_BUILD_MIN_CONFIRMED_DAYS,
+    )
+    ok_c, act_c, _ = evaluate_build_gate("⑨底背离", NINE_BUILD_MIN_CONFIRMED_DAYS,
+                                        track=TRACK_CONFIRMED)
+    ok_o, act_o, _note_o = evaluate_build_gate("⑨底背离", NINE_BUILD_MIN_CONFIRMED_DAYS,
+                                               track=TRACK_OPPORTUNITY)
+    check("确认版⑨满3天给建仓", ok_c and act_c is not None, str(act_c))
+    check("机会版一律不产交易动作", ok_o is False and act_o is None, "")
+    ok_short, act_short, _ = evaluate_build_gate("⑨底背离",
+                                                 NINE_BUILD_MIN_CONFIRMED_DAYS - 1,
+                                                 track=TRACK_CONFIRMED)
+    check("确认版⑨不足3天降级观察", ok_short is False and act_short == "观察", str(act_short))
 
     # ---- 汇总 ----
     print("\n" + "=" * 66)
