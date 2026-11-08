@@ -295,9 +295,16 @@ def main():
     check("轮动页观察版有视觉区分", "2px dashed" in hsrc2, "")
 
     rsrc = inspect.getsource(rot)
-    check("热力图筛选联动跟版本（不再硬编码 state）",
-          "_state_col = state_column(state_df)" in rsrc
-          and "state_df[_state_col] == selected_state" in rsrc, "")
+    # 2026-11-09 用户要求：九宫格「查看 XX 板块」按钮及整条状态筛选链路全部移除。
+    # 这里用源码串反向断言「确实删干净」，防止只删按钮、留下僵尸筛选状态。
+    check("九宫格「查看 XX 板块」按钮及筛选链路已彻底移除",
+          "查看 {state_label} 板块" not in rsrc
+          and "_select_heatmap_state" not in rsrc
+          and "rotation_hm_state" not in rsrc
+          and "清除状态筛选" not in rsrc
+          and "已按「" not in rsrc
+          and "selected_state" not in rsrc
+          and "当前筛选" not in rsrc, "")
     # 2026-11-08 用户要求：趋势验证页签整块删除（含 K线/RS图/评分过程/徽标）
     check("趋势验证页签已移除（无残留实现）",
           "_render_trend_tab" not in rsrc

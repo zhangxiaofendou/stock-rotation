@@ -24,7 +24,7 @@ from dashboard.components.state_card import (
 )
 # 「按状态切换筛选」维度已整块移除（2026-11-08），本页不再需要 drill_pickers。
 from dashboard.components.data_source_badge import render_src_badge
-from dashboard.components.grid_version import state_column, version_label, dual_mode
+from dashboard.components.grid_version import dual_mode
 from model.opportunity import build_state_list_text
 from model.swing_cycle import find_last_up_cycle
 from data.build_stock_hist import load_stock_names, offline_sector_components
@@ -122,14 +122,9 @@ def load_sector_kline(sector_code: str):
     return df
 
 
-def _select_heatmap_state(state_label: str):
-    """九宫格状态按钮回调：在控件创建前同步筛选状态，避免会话状态写入异常。"""
-    st.session_state["rotation_hm_state"] = state_label
-    # 行业选择器已随「按状态切换筛选」一并移除（2026-11-08），旧 session 键顺手清掉。
-    st.session_state.pop("merge_sector_picker", None)
-    st.session_state.pop("rotation_merge_filter", None)
-
-
+# 2026-11-09 用户要求：九宫格每格下方的「查看 XX 板块」按钮全部移除，
+# 连同整条「按状态筛选」链路（回调 / 选中高亮 / 已筛选提示 / 清除按钮）一并删除。
+# 九宫格现在只做双版本分布对照展示，不再承担筛选入口。
 def _heatmap_diff_states(state_df: pd.DataFrame):
     """两版计数不一致的格子集合（dual 差异高亮用）。"""
     if state_df is None or "raw_state" not in getattr(state_df, "columns", []):
@@ -140,8 +135,8 @@ def _heatmap_diff_states(state_df: pd.DataFrame):
 
 
 def _render_single_heatmap(state_df: pd.DataFrame, col: str, title: str,
-                           is_raw: bool, selected_state=None, diff_states=None):
-    """渲染单个版本的九宫格热力图（含筛选按钮）。"""
+                           is_raw: bool, diff_states=None):
+    """渲染单个版本的九宫格热力图（纯展示：计数 / 名单 / 差异边框 / 图例，无筛选按钮）。"""
     from html import escape as _esc  # 板块名进 HTML 前统一转义
 
     st.markdown(f"**{title}**", unsafe_allow_html=True)
@@ -168,17 +163,9 @@ def _render_single_heatmap(state_df: pd.DataFrame, col: str, title: str,
             signal = get_state_signal(state_label)
             signal_color = get_state_signal_color(state_label)
             bg = STATE_BG_COLORS.get(state_label, "background-color:#F5F5F5;")
-            is_selected = state_label == selected_state
             diff_border = (f"border:3px solid #E65100;"
                            if (diff_states and state_label in diff_states) else "")
-            border = (f"3px solid {color}" if is_selected
-                      else "2px dashed #BA7517" if is_raw else "1px solid #e0e0e0")
-            shadow = f"box-shadow:0 0 0 3px {color}33;" if is_selected else ""
-            selected_badge = (
-                f'<span style="display:inline-block; margin-left:5px; padding:2px 7px; border-radius:9px; '
-                f'background:{color}; color:#fff; font-size:10px; font-weight:700;">当前筛选</span>'
-                if is_selected else ""
-            )
+            border = "2px dashed #BA7517" if is_raw else "1px solid #e0e0e0"
             sector_lines = "<br>".join(_esc(str(s)) for s in sectors[:8])
             if len(sectors) > 8:
                 sector_lines += f"<br>...等{len(sectors)}个"
@@ -191,8 +178,8 @@ def _render_single_heatmap(state_df: pd.DataFrame, col: str, title: str,
             with column:
                 st.markdown(
                     f"""
-                    <div title="{title_attr}" style="{bg} min-height:178px; padding:12px; {diff_border} border:{border}; border-radius:8px; text-align:center; {shadow}">
-                      <div style="color:{color}; font-weight:700; font-size:14px;">{emoji} {state_label}{sup}{selected_badge}</div>
+                    <div title="{title_attr}" style="{bg} min-height:178px; padding:12px; {diff_border} border:{border}; border-radius:8px; text-align:center;">
+                      <div style="color:{color}; font-weight:700; font-size:14px;">{emoji} {state_label}{sup}</div>
                       <span style="display:inline-block; margin:5px 0 6px; padding:1px 10px; border-radius:10px; color:#fff; font-size:12px; font-weight:700; background:{signal_color};">{signal}</span>
                       <div style="color:{color}; font-size:22px; font-weight:700;">{count}</div>
                       {other_html}
@@ -200,15 +187,6 @@ def _render_single_heatmap(state_df: pd.DataFrame, col: str, title: str,
                     </div>
                     """,
                     unsafe_allow_html=True,
-                )
-                st.button(
-                    "✓ 当前已选" if is_selected else f"查看 {state_label} 板块",
-                    key=f"rotation_hm_select_{col}_{state_label}",
-                    type="primary" if is_selected else "secondary",
-                    width="stretch",
-                    disabled=is_selected,
-                    on_click=_select_heatmap_state,
-                    args=(state_label,),
                 )
 
     legend_items = []
@@ -224,10 +202,10 @@ def _render_single_heatmap(state_df: pd.DataFrame, col: str, title: str,
 
 
 def _render_heatmap_clickable(state_df: pd.DataFrame):
-    """渲染九宫格热力图及原生筛选按钮。
+    """渲染九宫格热力图（纯展示，无任何筛选按钮）。
 
     并排对照（固定口径）：左「已确认」右「原始」两个热力图同时显示，差异格橙色边框高亮，
-    一眼看出两版不同；两版共用同一筛选状态，点任一版按钮都筛选同一状态。
+    一眼看出两版不同。2026-11-09 起按用户要求移除每格「查看 XX 板块」按钮及整条筛选链路。
 
     缺 raw_state 列（旧快照）时降级为单版「已确认」。
     板块详情与买卖信号始终固定用「已确认」口径（不随观察版变化）。
@@ -235,8 +213,6 @@ def _render_heatmap_clickable(state_df: pd.DataFrame):
     if state_df is None or state_df.empty:
         st.warning("暂无数据")
         return
-
-    selected_state = st.session_state.get("rotation_hm_state")
 
     if dual_mode() and "raw_state" in state_df.columns:
         diff_states = _heatmap_diff_states(state_df)
@@ -246,13 +222,13 @@ def _render_heatmap_clickable(state_df: pd.DataFrame):
         )
         c1, c2 = st.columns(2)
         with c1:
-            _render_single_heatmap(state_df, "state", "✅ 已确认（平滑后）", False, selected_state, diff_states)
+            _render_single_heatmap(state_df, "state", "✅ 已确认（平滑后）", False, diff_states)
         with c2:
-            _render_single_heatmap(state_df, "raw_state", "🔶 原始 · 未防抖", True, selected_state, diff_states)
+            _render_single_heatmap(state_df, "raw_state", "🔶 原始 · 未防抖", True, diff_states)
         return
 
     # 降级路径：旧快照缺 raw_state 列时仅显示已确认单版
-    _render_single_heatmap(state_df, "state", "已确认（平滑后）", False, selected_state)
+    _render_single_heatmap(state_df, "state", "已确认（平滑后）", False)
 
 
 # ================================================================
@@ -628,27 +604,15 @@ def render():
 
 
     def _render_heatmap_tab(state_df):
-        """九宫格热力图页签。
+        """九宫格热力图页签（纯展示，无筛选交互）。
 
-        点击热力图方块即可按状态筛选板块（唯一筛选入口）。
-        「按状态切换筛选」维度已按用户要求整块移除（2026-11-08）。
+        2026-11-08：「按状态切换筛选」维度移除；2026-11-09：每格「查看 XX 板块」
+        按钮与整条状态筛选链路一并移除。九宫格只负责展示两版状态分布。
         """
         st.subheader("九宫格板块分布热力图")
         render_src_badge("ths", "derived", base=["ths_kline"])
-        st.caption("横轴：RS动量方向 | 纵轴：价格趋势方向　·　点击方块按状态筛选板块")
+        st.caption("横轴：RS动量方向 | 纵轴：价格趋势方向　·　鼠标悬浮格子可看完整板块名单")
         _render_heatmap_clickable(state_df)
-
-        selected_state = st.session_state.get("rotation_hm_state")
-        # 筛选列必须跟九宫格显示的版本一致，否则「看着A版筛出B版」
-        _state_col = state_column(state_df)
-        if selected_state:
-            n = int((state_df[_state_col] == selected_state).sum())
-            st.info(f"已按「{selected_state}」筛选 · 共 {n} 个板块（{version_label()}）")
-            if n == 0:
-                st.caption("该状态下暂无板块；点其它格子或下方按钮清除筛选。")
-            if st.button("清除状态筛选", key="rotation_hm_clear"):
-                st.session_state["rotation_hm_state"] = None
-                st.rerun()
 
         # 2026-11-08 用户要求：本页签下方的行业下拉、板块详情、个股下钻全部删除。
         # 相关渲染函数已一并移除；如需恢复请从 git 历史（commit 6ce6909 之前）取回。
