@@ -26,9 +26,9 @@ from dashboard.components.state_card import (
 )
 from dashboard.components.drill_pickers import (
     render_transition_picker,
-    render_sector_picker,
 )
-from dashboard.views.stock_drill import render as render_stock_drill
+# 个股下钻（stock_drill）已从本页移除（2026-11-08 用户要求删除该区域），
+# 不再 import：该模块会连带拉入成分股/行情等网络依赖，避免无谓加载。
 from dashboard.components.nav_state import persistent_tabs
 from signal_tracker.performance import get_sector_signal_summary
 from ai.consensus import compute_sector_consensus
@@ -854,7 +854,7 @@ def _get_suggestion(state: str, prev_state: str) -> str:
 def render():
     """渲染板块轮动监控页面"""
     st.title("板块轮动监控")
-    st.markdown("九宫格热力图、板块详情、个股下钻、趋势验证")
+    st.markdown("九宫格热力图、趋势验证")
 
     # 部署后首次渲染强制清除旧的失败缓存，避免 @st.cache_data 把历史 None 结果续命 24h
     if "rotation_cache_cleared_v84fbd5b" not in st.session_state:
@@ -931,25 +931,8 @@ def render():
             st.info("👆 请先选择筛选条件")
             return
 
-        st.markdown("---")
-        selected_code, selected_label = render_sector_picker(
-            matching_df, label="选择行业查看板块与个股详情", key="merge_sector_picker"
-        )
-
-        if not selected_code:
-            return
-
-        _render_sector_detail(state_df, score_df, selected_code)
-
-        st.markdown("---")
-        st.subheader("🔍 个股下钻")
-        render_src_badge("ths", "em")
-        st.caption("已关联当前筛选行业，可直接查看成分股排名、龙头识别、双重漏斗与个股详情。")
-        render_stock_drill(
-            selected_sector_code=selected_code,
-            sector_label=selected_label,
-            embedded=True,
-        )
+        # 2026-11-08 用户要求：本页签下方的行业下拉、板块详情、个股下钻全部删除。
+        # 如需恢复，从 git 历史取回该段即可，_render_sector_detail() 仍保留在模块内未被调用。
 
     # ================================================================
     # 受控 Tab 分发（九宫格热力图已合并板块详情）
