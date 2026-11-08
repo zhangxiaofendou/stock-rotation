@@ -14,6 +14,7 @@
 退出码 0 = 全 PASS，非 0 = 有 FAIL。无 pytest 依赖。
 """
 import datetime
+import io
 import json
 import os
 import shutil
@@ -543,6 +544,71 @@ def test_fill_full_market(tmp: str):
           f"轮数 {r4['rounds']} / {r4['reason']}")
 
 
+def test_seed_package(tmp: str):
+    """种子包随仓库发布：云端启动即释放数据，不依赖联网/后台线程。"""
+    from pathlib import Path
+    from unittest import mock
+    import zipfile
+    import data.seed_stock_data as seed
+
+    base = Path(tmp) / "seed_case"
+    persist = base / "persist"
+    parquet = persist / "parquet"
+    hist = parquet / "stock_hist"
+    cache = parquet / "cache"
+    hist.mkdir(parents=True, exist_ok=True)
+    cache.mkdir(parents=True, exist_ok=True)
+
+    # 造 3 只（多于两列，验证生成时只保留 date/close）
+    for code in ("600001", "600002", "600003"):
+        pd.DataFrame({
+            "date": [f"2026-01-{i + 1:02d}" for i in range(30)],
+            "close": [10.0 + i for i in range(30)],
+            "open": [10.0 + i for i in range(30)],
+            "volume": [100] * 30,
+        }).to_parquet(hist / f"{code}.parquet", index=False)
+    pd.DataFrame({"code": ["600001"], "gain": [2.5],
+                  "latest_date": ["2026-01-30"]}).to_parquet(
+        cache / "stock_cycles.parquet", index=False)
+    (persist / "stock_names.json").write_text(
+        json.dumps({"600001": "翻倍甲"}, ensure_ascii=False), encoding="utf-8")
+
+    zip_path = base / "stock_data.zip"
+    with mock.patch.object(seed, "PARQUET_DIR", parquet), \
+         mock.patch.object(seed, "PERSIST_DIR", persist):
+        built = seed.build_seed_zip(zip_path)
+    check("种子包生成：3 只 + 索引 + 名称表",
+          built["stocks"] == 3 and built["index"] and built["names"] and zip_path.exists(),
+          str({k: v for k, v in built.items() if k != "path"}))
+    with zipfile.ZipFile(zip_path) as z:
+        cols = list(pd.read_parquet(io.BytesIO(
+            z.read("stock_hist/600001.parquet"))).columns)
+    check("种子包只保留 date/close 两列（压到约 15MB）",
+          cols == ["date", "close"], str(cols))
+
+    # 模拟云端：持久卷为空，只有仓库里的 zip
+    cloud = base / "cloud"
+    c_parquet = cloud / "parquet"
+    (c_parquet / "stock_hist").mkdir(parents=True, exist_ok=True)
+    (c_parquet / "stock_hist" / "600001.parquet").write_bytes(b"KEEP_ME")
+    with mock.patch.object(seed, "PARQUET_DIR", c_parquet), \
+         mock.patch.object(seed, "PERSIST_DIR", cloud), \
+         mock.patch.object(seed, "SEED_ZIP", zip_path):
+        r1 = seed.restore_seed_if_needed()
+        check("云端启动从种子包补齐缺失个股 + 索引 + 名称表",
+              r1["status"] == "ok" and r1["restored"] == 2
+              and r1["index"] and r1["names"] and r1["total"] == 3,
+              str(r1))
+        check("种子包绝不覆盖云端已有文件",
+              (c_parquet / "stock_hist" / "600001.parquet").read_bytes() == b"KEEP_ME", "")
+        check("周期索引与名称表已释放到正确位置",
+              (c_parquet / "cache" / "stock_cycles.parquet").exists()
+              and (cloud / "stock_names.json").exists(), "")
+        r2 = seed.restore_seed_if_needed()
+        check("再次调用幂等（skip，无重复写盘）",
+              r2["status"] == "skip" and r2["restored"] == 0, str(r2))
+
+
 def test_zoom():
     """小图默认紧凑；点「🔍 放大」才弹大图（按钮未点击时不得弹窗）。"""
     st = _stub_streamlit()
@@ -624,6 +690,9 @@ def main():
 
     print("\n[9] 一次后台任务循环补到覆盖达标")
     test_fill_full_market(tmp)
+
+    print("\n[10] 种子包（云端启动即有数据，不依赖联网）")
+    test_seed_package(tmp)
 
     print("\n" + "=" * 70)
     print(f"结果: {len(PASS)} PASS / {len(FAIL)} FAIL")
