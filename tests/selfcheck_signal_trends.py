@@ -492,6 +492,57 @@ def test_cycle_index(tmp: str):
     check("覆盖统计带数据截至日", bool(cov.get("latest")), str(cov))
 
 
+def test_fill_full_market(tmp: str):
+    """一次后台任务循环补到覆盖达标（不依赖页面 rerun 每 10 分钟踢一脚）。"""
+    from pathlib import Path
+    from unittest import mock
+    import data.build_stock_hist as bsh
+
+    idx = Path(tmp) / "cycle_index_ok.parquet"
+    idx.write_text("ok", encoding="utf-8")
+
+    def _run(seq, oks, max_rounds=5):
+        state = {"i": 0, "enrich": 0}
+
+        def _count():
+            return seq[min(state["i"], len(seq) - 1)]
+
+        def _enrich():
+            k = state["enrich"]
+            state["enrich"] += 1
+            state["i"] += 1
+            return {"ok": oks[min(k, len(oks) - 1)], "failed": 0, "skipped": 0}
+
+        with mock.patch.object(bsh, "_cached_stock_count", side_effect=_count), \
+             mock.patch.object(bsh, "enrich_stock_hist", side_effect=_enrich), \
+             mock.patch.object(bsh, "CYCLE_INDEX_PATH", idx), \
+             mock.patch.object(bsh, "build_cycle_index", return_value={"ok": True}), \
+             mock.patch.object(bsh.time, "sleep", return_value=None):
+            res = bsh.fill_full_market(min_stocks=3000, max_rounds=max_rounds,
+                                       wall_clock=3600)
+        return res, state["enrich"]
+
+    r1, n1 = _run([5000], [0])
+    check("覆盖已达标 → 只跑一轮常规增量，不重复抓全市场",
+          n1 == 1 and r1["rounds"] == 1 and r1["done"] and "常规增量" in r1["reason"],
+          f"轮数 {r1['rounds']} / {r1['reason']}")
+
+    r2, n2 = _run([100, 1200, 2500, 3200], [1000] * 4)
+    check("覆盖不足 → 同一次任务内循环补到达标",
+          n2 == 3 and r2["done"] and r2["cached"] >= 3000,
+          f"轮数 {r2['rounds']} 缓存 {r2['cached']} / {r2['reason']}")
+
+    r3, n3 = _run([100, 100, 100, 100], [0, 0, 0])
+    check("连续两轮无新增 → 提前停止，不死循环",
+          n3 == 2 and not r3["done"] and "连续两轮" in r3["reason"],
+          f"轮数 {r3['rounds']} / {r3['reason']}")
+
+    r4, n4 = _run([100, 200, 300, 400, 500], [1, 1, 1, 1, 1], max_rounds=3)
+    check("始终不达标 → 受最大轮数约束",
+          n4 == 3 and not r4["done"] and "最大轮数" in r4["reason"],
+          f"轮数 {r4['rounds']} / {r4['reason']}")
+
+
 def test_zoom():
     """小图默认紧凑；点「🔍 放大」才弹大图（按钮未点击时不得弹窗）。"""
     st = _stub_streamlit()
@@ -570,6 +621,9 @@ def main():
 
     print("\n[8] 重建遗留 running 状态清理 + 补齐重试")
     test_stale_pipeline_reap(tmp)
+
+    print("\n[9] 一次后台任务循环补到覆盖达标")
+    test_fill_full_market(tmp)
 
     print("\n" + "=" * 70)
     print(f"结果: {len(PASS)} PASS / {len(FAIL)} FAIL")

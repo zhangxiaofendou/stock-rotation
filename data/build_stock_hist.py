@@ -473,6 +473,70 @@ def enrich_stock_hist(workers: int = 10, budget: float = None) -> dict:
         return {"candidates": 0, "ok": 0, "failed": 0, "skipped": 0, "elapsed": 0.0}
 
 
+def fill_full_market(min_stocks: int = 3000, max_rounds: int = 8,
+                     wall_clock: float = 1500.0) -> dict:
+    """管线入口：覆盖不足时，在**同一次后台任务里循环**把全市场个股日线抓齐。
+
+    为什么必须循环（2026-11-08 第三个卡点）：单次 ``enrich_stock_hist`` 有限时预算
+    （首轮 420s、之后 150s），云端 2vCPU + 网络慢时一轮只能抓 1000~2000 只。
+    原先靠 ``app._maybe_bootstrap_stock_hist`` 每 10 分钟再触发一轮，但那个触发点
+    **只在页面会话执行 main() 时才会跑**——用户关掉页面，补齐就永远停在半路。
+    这里把「补到达标」收进同一个后台线程，一次触发跑到底；日常已达标时仍只跑
+    一轮增量（更新当日日线），不重复抓、不改变每日管线行为。
+
+    返回 ``{"rounds","ok","failed","skipped","cached","done","reason","elapsed"}``。
+    """
+    started = time.time()
+    stats = {"rounds": 0, "ok": 0, "failed": 0, "skipped": 0,
+             "cached": _cached_stock_count(), "done": False, "reason": "", "elapsed": 0.0}
+
+    def _accum(r):
+        stats["ok"] += int(r.get("ok", 0))
+        stats["failed"] += int(r.get("failed", 0))
+        stats["skipped"] += int(r.get("skipped", 0))
+
+    # 日常：覆盖已足 → 只跑一轮增量，保持原有行为（不重复抓 5600 只）
+    if stats["cached"] >= min_stocks and CYCLE_INDEX_PATH.exists():
+        _accum(enrich_stock_hist())
+        stats["rounds"] = 1
+        stats["cached"] = _cached_stock_count()
+        stats["done"] = True
+        stats["reason"] = "覆盖已达标，执行常规增量"
+        stats["elapsed"] = round(time.time() - started, 1)
+        return stats
+
+    zero_rounds = 0
+    for _ in range(max(1, int(max_rounds))):
+        if time.time() - started > wall_clock:
+            stats["reason"] = "达到总时长上限"
+            break
+        r = enrich_stock_hist()
+        stats["rounds"] += 1
+        _accum(r)
+        stats["cached"] = _cached_stock_count()
+        if not CYCLE_INDEX_PATH.exists():
+            try:
+                build_cycle_index()
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"补建周期索引失败（不影响抓取）: {e}")
+        if stats["cached"] >= min_stocks and CYCLE_INDEX_PATH.exists():
+            stats["done"] = True
+            stats["reason"] = "全市场覆盖达标且索引已生成"
+            break
+        zero_rounds = zero_rounds + 1 if int(r.get("ok", 0)) == 0 else 0
+        if zero_rounds >= 2:
+            stats["reason"] = "连续两轮无新增（网络/数据源受限），本轮停止"
+            break
+        time.sleep(5)
+    else:
+        stats["reason"] = "达到最大轮数"
+
+    stats["elapsed"] = round(time.time() - started, 1)
+    logger.info(f"全市场个股日线补齐：{stats['rounds']} 轮 / 新增 {stats['ok']} / "
+                f"缓存 {stats['cached']} 只 / done={stats['done']} / {stats['reason']}")
+    return stats
+
+
 def enrich_for_signal_sectors(max_codes: int = 600, workers: int = 8,
                               budget: float = 150.0) -> dict:
     """兼容旧入口：现统一走全市场增量抓取。"""

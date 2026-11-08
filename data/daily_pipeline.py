@@ -683,17 +683,22 @@ def main():
         except Exception as e:
             steps.append(f"双源校验: 跳过({e})")
 
-        # 10. 个股日线（「上一轮上涨周期」榜单用）：限时增量抓取，绝不拖垮主管线
+        # 10. 个股日线（「上一轮上涨周期」榜单用）：一次后台任务循环补到覆盖达标。
+        # 覆盖已足时仍只跑一轮增量；覆盖不足时循环，避免「用户关页面就停在半路」。
         try:
-            from data.build_stock_hist import enrich_stock_hist, build_cycle_index, CYCLE_INDEX_PATH
-            st_stats = enrich_stock_hist()
+            from data.build_stock_hist import fill_full_market, build_cycle_index, CYCLE_INDEX_PATH
+            st_stats = fill_full_market()
             # 索引缺失（例如首次抓完但写索引失败）时补建，页面永远不用逐只算 ZigZag
             if not os.path.exists(str(CYCLE_INDEX_PATH)):
                 build_cycle_index()
+            _rounds = int(st_stats.get("rounds", 1))
+            _note = ("已补齐" if st_stats.get("done")
+                     else str(st_stats.get("reason") or "本轮未达标"))
             steps.append(
-                f"个股日线: +{st_stats.get('ok', 0)}"
+                f"个股日线: {_rounds}轮 +{st_stats.get('ok', 0)}"
                 f"/跳过{st_stats.get('skipped', 0)}"
                 f"/失败{st_stats.get('failed', 0)}"
+                f"/缓存{st_stats.get('cached', 0)}只（{_note}）"
             )
         except Exception as e:  # noqa: BLE001
             steps.append(f"个股日线: 跳过({e})")
