@@ -22,9 +22,10 @@ TARGET = os.path.join(ROOT, "dashboard", "views", "market_temp.py")
 _STUB = None
 
 # 修复时新增的两段（用于构造"修复前"变体）。
-# 注意：market_temp 经 dual 重构后，行业列表构建被抽到 _build_dist_from_state_df
-# / _build_dist_from_dict 两个 helper 内（两段源码逐字相同），故剥离时必须 replace
-# 全部出现（count=-1），否则只剥掉第一处、测试仍走第二处而误报"修复前已含行业名"。
+# 注意：market_temp 经 dual 重构后，行业列表由 _build_dist_from_state_df /
+# _build_dist_from_dict 两个 helper 构建（返回含 "sectors" 的 dict），柱状图与饼图
+# 共用，故"修复前"变体只剥离【饼图那行 customdata】（悬停功能本身），
+# 绝不能剥离 sectors 构建块，否则柱状图 dist_df["sectors"] 会 KeyError。
 NEW_DIST_BLOCK = '''            names = [get_sector_name(c) for c in codes]
             sectors_text = ("<br>".join(
                 "、".join(names[i:i + 6]) for i in range(0, len(names), 6))
@@ -32,13 +33,8 @@ NEW_DIST_BLOCK = '''            names = [get_sector_name(c) for c in codes]
             data.append({"state": stt, "count": len(codes),
                          "color": STATE_COLORS.get(stt, "#9E9E9E"), "sectors": sectors_text})
 '''
-# 剥离后用"不绑定 sectors"的等价 append 替换，避免 NameError 且保留数据。
-NEW_DIST_BLOCK_REPLACEMENT = '''            data.append({"state": stt, "count": len(codes),
-                         "color": STATE_COLORS.get(stt, "#9E9E9E")})
+NEW_HOVER_BLOCK = '''            customdata=[[s] for s in pie_df["sectors"]],
 '''
-NEW_HOVER_BLOCK = '''            customdata=[[s] for s in dist_df["sectors"]],
-'''
-NEW_SECTORS_LINE = 'custom_data=["sectors"]'
 
 
 def install_streamlit_stub():
@@ -71,11 +67,8 @@ def load_variant(strip_hover=False):
     if strip_hover:
         assert NEW_DIST_BLOCK in src, "锚点1不存在，脚本过期"
         assert NEW_HOVER_BLOCK in src, "锚点2不存在，脚本过期"
-        assert NEW_SECTORS_LINE in src, "锚点3不存在，脚本过期"
-        # 替换（非删除）dist 块：两个 helper 都含该块，必须全部替换（count=-1）
-        src = src.replace(NEW_DIST_BLOCK, NEW_DIST_BLOCK_REPLACEMENT)
+        # 只剥离饼图那行 customdata（悬停功能本身）；保留 sectors 构建块供柱状图使用
         src = src.replace(NEW_HOVER_BLOCK, "", 1)
-        src = src.replace(NEW_SECTORS_LINE, "", 1)
     mod = types.ModuleType("market_temp_hover_under_test")
     mod.__file__ = TARGET
     exec(compile(src, TARGET, "exec"), mod.__dict__)

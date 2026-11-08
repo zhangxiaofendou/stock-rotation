@@ -340,13 +340,16 @@ def _render_market_overview():
         fig_dist.update_layout(height=350, margin={"l": 10, "r": 10, "t": 10, "b": 60},
                                xaxis={"tickangle": 30}, yaxis_title="板块数量")
         st.plotly_chart(fig_dist, width="stretch")
+        pie_df = dist_df[dist_df["count"] > 0]
         fig_pie = px.pie(
-            dist_df[dist_df["count"] > 0], values="count", names="state",
-            color="state", color_discrete_map={s: STATE_COLORS.get(s, "#9E9E9E") for s in dist_df["state"]},
-            hole=0.4, custom_data=["sectors"])
+            pie_df, values="count", names="state",
+            color="state", color_discrete_map={s: STATE_COLORS.get(s, "#9E9E9E") for s in pie_df["state"]},
+            hole=0.4)
         fig_pie.update_layout(height=400, margin={"l": 10, "r": 10, "t": 10, "b": 10})
+        # 强制 customdata 仅含板块列表单列，避免 px.pie 自动追加状态名污染 hover
         fig_pie.update_traces(
             textposition="inside", textinfo="percent+label",
+            customdata=[[s] for s in pie_df["sectors"]],
             hovertemplate=("<b>%{label}</b><br>板块数：%{value}（%{percent}）<br>"
                            "行业：%{customdata[0]}<extra></extra>"))
         st.plotly_chart(fig_pie, width="stretch")
