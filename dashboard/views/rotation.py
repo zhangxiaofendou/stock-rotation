@@ -561,10 +561,12 @@ def _render_signal_trends(state_df: pd.DataFrame):
                         if j == 0:
                             if not comps:
                                 st.caption("该板块暂无离线成分股映射。")
+                            elif cover.get("index") is False:
+                                st.caption("周期索引还在后台生成中；稍后刷新本页即可看到榜单。")
                             else:
                                 st.caption(
-                                    "暂无符合条件的个股（或周期索引仍在生成中）；"
-                                    "随后台补齐会自动更新。"
+                                    f"已扫描的 {scanned} 只成分股中，暂无「上一轮上涨周期涨幅 "
+                                    f"> {STOCK_CYCLE_MIN_GAIN:.0%}」的标的（数据已就绪）。"
                                 )
                         continue
 

@@ -805,6 +805,17 @@ def main():
     except Exception:
         logger.warning("启动恢复 parquet 镜像失败（走原自动刷新逻辑）", exc_info=True)
 
+    # 个股日线/周期索引种子包：随仓库发布，云端启动即从 zip 释放，
+    # 不依赖云端联网或后台 daemon 线程（那两条路在重建时都不可靠）。
+    # 只补缺口、绝不覆盖已有文件；达标后直接跳过，一次会话可重复调用。
+    try:
+        from data.seed_stock_data import restore_seed_if_needed
+        _seed = restore_seed_if_needed()
+        if _seed.get("restored"):
+            logger.info(f"已从种子包恢复个股日线 {_seed['restored']} 只")
+    except Exception:  # noqa: BLE001
+        logger.warning("个股种子包恢复失败（不影响页面）", exc_info=True)
+
     # 重建会杀掉后台 daemon 线程，进度文件可能遗留 status="running"；
     # 先清掉，否则下面两个自动触发入口（以及用户手动刷新）全被死锁挡住。
     _reap_stale_pipeline()
