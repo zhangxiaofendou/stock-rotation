@@ -303,26 +303,25 @@ def _render_market_overview():
     # 兼容旧版 7 元组返回值（历史单测/缓存仍可能给 7 项）
 
     # —— 九宫格分布图 helper（dual 并排 / 单版复用）——
-    def _build_dist_from_state_df(sdf, col):
+    # pct_map: {sector_code: 最近一个交易日涨跌幅%}，供悬浮列表逐个行业显示涨幅。
+    def _build_dist_from_state_df(sdf, col, pct_map=None):
+        pct_map = pct_map or {}
         data = []
         for stt in ALL_STATES:
             codes = sdf[sdf[col] == stt]["sector_code"].tolist()
-            names = [get_sector_name(c) for c in codes]
-            sectors_text = ("<br>".join(
-                "、".join(names[i:i + 6]) for i in range(0, len(names), 6))
-                if names else "—")
+            items = [(get_sector_name(c), pct_map.get(str(c)), str(c)) for c in codes]
+            sectors_text = build_breadth_hover_text(items, per_line=4) if items else "—"
             data.append({"state": stt, "count": len(codes),
                          "color": STATE_COLORS.get(stt, "#9E9E9E"), "sectors": sectors_text})
         return data
 
-    def _build_dist_from_dict(dist):
+    def _build_dist_from_dict(dist, pct_map=None):
+        pct_map = pct_map or {}
         data = []
         for stt in ALL_STATES:
             codes = dist.get(stt, [])
-            names = [get_sector_name(c) for c in codes]
-            sectors_text = ("<br>".join(
-                "、".join(names[i:i + 6]) for i in range(0, len(names), 6))
-                if names else "—")
+            items = [(get_sector_name(c), pct_map.get(str(c)), str(c)) for c in codes]
+            sectors_text = build_breadth_hover_text(items, per_line=4) if items else "—"
             data.append({"state": stt, "count": len(codes),
                          "color": STATE_COLORS.get(stt, "#9E9E9E"), "sectors": sectors_text})
         return data
@@ -335,7 +334,8 @@ def _render_market_overview():
             x=dist_df["state"], y=dist_df["count"],
             marker_color=dist_df["color"], text=dist_df["count"], textposition="auto",
             customdata=[[s] for s in dist_df["sectors"]],
-            hovertemplate=("<b>%{x}</b><br>板块数：%{y}<br>%{customdata[0]}<extra></extra>"),
+            hovertemplate=("<b>%{x}</b><br>板块数：%{y}<br>"
+                           "行业（最近交易日涨幅）：<br>%{customdata[0]}<extra></extra>"),
         ))
         fig_dist.update_layout(height=350, margin={"l": 10, "r": 10, "t": 10, "b": 60},
                                xaxis={"tickangle": 30}, yaxis_title="板块数量")
@@ -351,7 +351,7 @@ def _render_market_overview():
             textposition="inside", textinfo="percent+label",
             customdata=[[s] for s in pie_df["sectors"]],
             hovertemplate=("<b>%{label}</b><br>板块数：%{value}（%{percent}）<br>"
-                           "行业：%{customdata[0]}<extra></extra>"))
+                           "行业（最近交易日涨幅）：<br>%{customdata[0]}<extra></extra>"))
         st.plotly_chart(fig_pie, width="stretch")
     if len(_loaded) >= 8:
         (market_status, state_df, state_dist, up_count, down_count,
@@ -360,6 +360,16 @@ def _render_market_overview():
         (market_status, state_df, state_dist, up_count, down_count,
          flat_count, group_stats) = _loaded[:7]
         breadth_lists = {"上涨": [], "横盘": [], "下跌": []}
+
+    # 板块代码 → 最近一个交易日涨跌幅（%）映射：直接从已有 breadth_lists 汇总，
+    # 不额外读盘、不改缓存返回值结构。供柱状图/饼图悬浮列表逐行业显示涨幅。
+    pct_map = {}
+    for _cat in ("上涨", "横盘", "下跌"):
+        for _name, _pct, _code in breadth_lists.get(_cat, []):
+            try:
+                pct_map[str(_code)] = float(_pct)
+            except (TypeError, ValueError):
+                continue
 
     if state_df is None or state_df.empty:
         st.warning("暂无板块状态数据，请先运行数据更新流程")
@@ -462,11 +472,11 @@ def _render_market_overview():
     if dual_mode() and "raw_state" in state_df.columns:
         c1, c2 = st.columns(2)
         with c1:
-            _render_dist_charts(_build_dist_from_state_df(state_df, "state"), "✅ 已确认（平滑后）")
+            _render_dist_charts(_build_dist_from_state_df(state_df, "state", pct_map), "✅ 已确认（平滑后）")
         with c2:
-            _render_dist_charts(_build_dist_from_state_df(state_df, "raw_state"), "🔶 原始 · 未防抖")
+            _render_dist_charts(_build_dist_from_state_df(state_df, "raw_state", pct_map), "🔶 原始 · 未防抖")
     elif state_dist:
-        _render_dist_charts(_build_dist_from_dict(state_dist), "九宫格状态分布")
+        _render_dist_charts(_build_dist_from_dict(state_dist, pct_map), "九宫格状态分布")
 
     # ================================================================
     # 风格雷达：板块组强弱统计

@@ -21,17 +21,14 @@ TARGET = os.path.join(ROOT, "dashboard", "views", "market_temp.py")
 
 _STUB = None
 
-# 修复时新增的两段（用于构造"修复前"变体）。
+# 修复时新增的段（用于构造"修复前"变体 / 校验锚点未过期）。
 # 注意：market_temp 经 dual 重构后，行业列表由 _build_dist_from_state_df /
 # _build_dist_from_dict 两个 helper 构建（返回含 "sectors" 的 dict），柱状图与饼图
 # 共用，故"修复前"变体只剥离【饼图那行 customdata】（悬停功能本身），
 # 绝不能剥离 sectors 构建块，否则柱状图 dist_df["sectors"] 会 KeyError。
-NEW_DIST_BLOCK = '''            names = [get_sector_name(c) for c in codes]
-            sectors_text = ("<br>".join(
-                "、".join(names[i:i + 6]) for i in range(0, len(names), 6))
-                if names else "—")
-            data.append({"state": stt, "count": len(codes),
-                         "color": STATE_COLORS.get(stt, "#9E9E9E"), "sectors": sectors_text})
+# 2026-11-08：列表改为「行业名 + 最近交易日涨幅」，统一复用 build_breadth_hover_text。
+NEW_DIST_BLOCK = '''            items = [(get_sector_name(c), pct_map.get(str(c)), str(c)) for c in codes]
+            sectors_text = build_breadth_hover_text(items, per_line=4) if items else "—"
 '''
 NEW_HOVER_BLOCK = '''            customdata=[[s] for s in pie_df["sectors"]],
 '''
@@ -75,8 +72,12 @@ def load_variant(strip_hover=False):
     return mod
 
 
-def pie_customdata(mod):
-    """跑 _render_market_overview，返回饼图 trace 的 customdata（无则 None）。"""
+def pie_customdata(mod, with_pct=False):
+    """跑 _render_market_overview，返回饼图 trace 的 customdata（无则 None）。
+
+    with_pct=True 时 load_market_data 返回 8 元组（含 breadth_lists），
+    以验证「行业列表附带最近交易日涨跌幅」。
+    """
     state_df = pd.DataFrame(
         {"date": ["2026-10-31"] * 2, "sector_code": ["881101", "881102"]}
     )
@@ -85,10 +86,19 @@ def pie_customdata(mod):
         "⑨底背离": ["881104"],
     }
     group_stats = {}
-    mod.load_market_data = lambda use_raw=False: (
-        {"mode": "normal", "reason": "测试"}, state_df, state_dist,
-        20, 10, 5, group_stats,
-    )
+    common = ({"mode": "normal", "reason": "测试"}, state_df, state_dist,
+              20, 10, 5, group_stats)
+    if with_pct:
+        breadth = {
+            "上涨": [("行业881101", 1.23, "881101")],
+            "横盘": [],
+            "下跌": [("行业881102", -0.88, "881102"),
+                     ("行业881103", -2.10, "881103"),
+                     ("行业881104", -1.05, "881104")],
+        }
+        mod.load_market_data = lambda use_raw=False: common + (breadth,)
+    else:
+        mod.load_market_data = lambda use_raw=False: common
     mod.render_src_badge = lambda *a, **k: None
     mod.get_sector_name = lambda c: f"行业{c}"
     mod._render_market_overview()
@@ -107,7 +117,7 @@ def main():
     _STUB = install_streamlit_stub()
     fails = 0
 
-    print("[1/2] 修复前变体（无 custom_data）悬停应不含行业名 ...")
+    print("[1/3] 修复前变体（无 custom_data）悬停应不含行业名 ...")
     old_cd = pie_customdata(load_variant(strip_hover=True))
     old_text = "" if old_cd is None else " ".join(
         str(v) for row in old_cd for v in (row if hasattr(row, "__iter__") else [row])
@@ -121,7 +131,7 @@ def main():
         print("      FAIL: 修复前居然已含行业名，测试无效")
         fails += 1
 
-    print("[2/2] 当前实现：悬停 customdata 应含全部行业名称 ...")
+    print("[2/3] 当前实现：悬停 customdata 应含全部行业名称 ...")
     _STUB.reset_mock()  # 清掉第1步的调用记录，避免捞到旧变体的饼图
     cd = pie_customdata(load_variant())
     if cd is None:
@@ -138,7 +148,21 @@ def main():
         else:
             print(f"      OK: 通过，{len(cd)} 个扇区均携带行业列表（换行文本）")
 
-    print("结果：全部通过" if fails == 0 else f"结果：{2 - fails} 通过 / {fails} 失败")
+    print("[3/3] 悬停列表应逐行业显示「最近一个交易日涨幅」 ...")
+    _STUB.reset_mock()
+    cd3 = pie_customdata(load_variant(), with_pct=True)
+    txt3 = "" if cd3 is None else " ".join(
+        str(v) for row in cd3 for v in (row if hasattr(row, "__iter__") else [row])
+    )
+    need_pct = ["行业881101 +1.23%", "行业881102 -0.88%", "行业881103 -2.10%"]
+    missing3 = [s for s in need_pct if s not in txt3]
+    if missing3:
+        print(f"      FAIL: 悬停文本缺少行业涨幅: {missing3}")
+        fails += 1
+    else:
+        print("      OK: 通过，行业名后均带当日涨跌幅百分比")
+
+    print("结果：全部通过" if fails == 0 else f"结果：{3 - fails} 通过 / {fails} 失败")
     return 0 if fails == 0 else 1
 
 

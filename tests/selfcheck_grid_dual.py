@@ -213,8 +213,14 @@ def main():
           and "板块数：%{y}" in mtsrc, "")
     check("九宫格分布 dual 并排两版",
           "dual_mode()" in mtsrc
-          and '_build_dist_from_state_df(state_df, "state")' in mtsrc
-          and '_build_dist_from_state_df(state_df, "raw_state")' in mtsrc, "")
+          and '_build_dist_from_state_df(state_df, "state", pct_map)' in mtsrc
+          and '_build_dist_from_state_df(state_df, "raw_state", pct_map)' in mtsrc, "")
+    check("柱状图/饼图 hover 标注最近交易日涨幅",
+          mtsrc.count("行业（最近交易日涨幅）") >= 2, "")
+    check("涨幅映射来自 breadth_lists（不额外读盘）",
+          "pct_map = {}" in mtsrc and 'breadth_lists.get(_cat, [])' in mtsrc, "")
+    check("悬浮列表复用 build_breadth_hover_text（名称+涨幅）",
+          "build_breadth_hover_text(items, per_line=4)" in mtsrc, "")
 
     # ---- 7. 持仓页双版本 + 同格清单 ----
     print("\n[7] 持仓页")
