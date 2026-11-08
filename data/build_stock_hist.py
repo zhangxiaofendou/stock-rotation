@@ -46,6 +46,7 @@ _CN_TO_EN = {
 _CORE_COLS = ["date", "open", "high", "low", "close", "volume"]
 
 NAMES_PATH = PERSIST_DIR / "stock_names.json"
+CYCLE_INDEX_PATH = PARQUET_DIR / "cache" / "stock_cycles.parquet"
 
 
 # ============================================================
@@ -62,21 +63,101 @@ def _load_json(name: str) -> dict:
         return {}
 
 
-def offline_sector_components(sector_codes) -> dict:
-    """反查 881 板块 → 成分股代码（离线）。返回 {881: [code, ...]}。
+# 同花顺 881 行业名 → 申万二级名（仅用于申万映射里带「Ⅱ」或名称略有差异的板块）
+# 这些别名经过 config/stock_industry_sw.json 实际二级名核对，不是猜的。
+_SW_L2_ALIASES = {
+    "IT服务": ["IT服务Ⅱ"],
+    "游戏": ["游戏Ⅱ"],
+    "军工电子": ["军工电子Ⅱ"],
+    "其他电子": ["其他电子Ⅱ"],
+    "轨交设备": ["轨交设备Ⅱ"],
+    "燃气": ["燃气Ⅱ"],
+    "白酒": ["白酒Ⅱ"],
+    "旅游及酒店": ["旅游及景区", "酒店餐饮"],
+    "汽车整车": ["乘用车", "商用车"],
+    "油气开采及服务": ["油服工程"],
+    "电子化学品": ["电子化学品Ⅱ"],
+    "非金属材料": ["非金属材料Ⅱ"],
+}
 
-    口径说明：``stock_industry_em.json`` 是「个股 → 行业名」，
-    ``em_to_sw.json`` 是「行业名 → 881 代码」。两者交叉得到映射，
-    覆盖以本地配置实际收录的行业为准（未收录的板块返回空列表，不报错）。
+
+def _sw_l2_index() -> dict:
+    """{申万二级名: [股票代码]}，来自随仓库发布的 stock_industry_sw.json。"""
+    sw = _load_json("stock_industry_sw.json")
+    out = {}
+    for code, info in sw.items():
+        n = str((info or {}).get("l2") or "").strip()
+        if n:
+            out.setdefault(n, []).append(str(code))
+    return out
+
+
+def offline_sector_components(sector_codes) -> dict:
+    """反查 881 板块 → 成分股代码（纯离线，三路合并），返回 {881: [code, ...]}。
+
+    合并来源（按可信度依次叠加，去重）：
+      A. ``stock_industry_em.json``（个股→东财行业名）× ``em_to_sw.json``（名→881）
+      B. 881 行业名 == 申万二级名（或加「Ⅱ」后缀 / 走 ``_SW_L2_ALIASES``）
+      C. ``em_to_sw_industry.json`` 众数桥接，仅在二级置信度 ≥0.8 时采用
+         （低置信桥接会把别的行业股票混进来，已设闸门）
+
+    单路只覆盖 65/90，三路合并可达 80/90，别名补齐后 90/90。
     """
+    want = {str(c) for c in sector_codes}
+    out = {c: set() for c in want}
+    if not want:
+        return {}
+
+    universe = _load_json("em_industry_universe.json")  # 881 -> 同花顺行业名
     stock_to_ind = _load_json("stock_industry_em.json")
     ind_to_881 = _load_json("em_to_sw.json")
-    want = {str(c) for c in sector_codes}
-    out = {c: [] for c in want}
+    bridge = _load_json("em_to_sw_industry.json")
+    l2index = _sw_l2_index()
+
+    # A. 东财行业名 → 881
     for code, ind in stock_to_ind.items():
         c881 = str(ind_to_881.get(ind, ""))
         if c881 in want:
-            out[c881].append(str(code))
+            out[c881].add(str(code))
+
+    emnames = {}
+    for name, c in ind_to_881.items():
+        emnames.setdefault(str(c), []).append(name)
+
+    # B/C 按 881 名匹配申万二级
+    for c881 in want:
+        nm = str(universe.get(c881) or "").strip()
+        l2_candidates = []
+        if nm in l2index:
+            l2_candidates.append(nm)
+        if (nm + "Ⅱ") in l2index:
+            l2_candidates.append(nm + "Ⅱ")
+        l2_candidates.extend(_SW_L2_ALIASES.get(nm, []))
+        for l2 in set(l2_candidates):
+            out[c881].update(l2index.get(l2, []))
+        # C. 众数桥接（置信度闸门）
+        for emn in emnames.get(c881, []):
+            b = bridge.get(emn) or {}
+            l2 = b.get("l2")
+            try:
+                conf = float(b.get("c2") or 0)
+            except (TypeError, ValueError):
+                conf = 0.0
+            if l2 and conf >= 0.8:
+                out[c881].update(l2index.get(str(l2), []))
+
+    return {c: sorted(v) for c, v in out.items()}
+
+
+def full_market_universe() -> list:
+    """全市场 A 股代码（两份随仓库发布的行业映射取并集，去重保序）。"""
+    seen, out = set(), []
+    for name in ("stock_industry_em.json", "stock_industry_sw.json"):
+        for code in _load_json(name).keys():
+            c = str(code)
+            if c not in seen:
+                seen.add(c)
+                out.append(c)
     return out
 
 
@@ -156,9 +237,13 @@ def _normalize(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def _existing_max_date(store: ParquetStore, code: str) -> str:
+    """只读 date 列判断增量，避免全市场 5600 只时逐个读完整 OHLCV。"""
     try:
-        df = store.load_stock_hist(code)
-        if df is None or df.empty or "date" not in df.columns:
+        path = os.path.join(str(PARQUET_DIR), "stock_hist", f"{code}.parquet")
+        if not os.path.exists(path):
+            return ""
+        df = pd.read_parquet(path, columns=["date"])
+        if df.empty:
             return ""
         return str(df["date"].max())[:10]
     except Exception:  # noqa: BLE001
@@ -172,6 +257,48 @@ def _fetch_one(code: str, days: int) -> pd.DataFrame:
     end = pd.Timestamp.today().strftime("%Y%m%d")
     raw = src.get_stock_hist(str(code), start, end)
     return _normalize(raw)
+
+
+def build_cycle_index() -> dict:
+    """把全市场个股「上一轮上涨周期」预计算落盘，供页面秒级读取。
+
+    逐只算 5600 个 ZigZag 约需 40–50 秒，放在后台管线/离线脚本里跑；
+    页面只读 ``cache/stock_cycles.parquet`` 一个文件（毫秒级）。
+    """
+    from model.swing_cycle import find_last_up_cycle
+
+    d = os.path.join(str(PARQUET_DIR), "stock_hist")
+    files = [os.path.join(d, f) for f in os.listdir(d) if f.endswith(".parquet")] \
+        if os.path.isdir(d) else []
+    rows = []
+    for f in files:
+        try:
+            df = pd.read_parquet(f, columns=["date", "close"]).dropna(subset=["close"])
+            if df.empty:
+                continue
+            cyc = find_last_up_cycle(df["date"].tolist(), df["close"].tolist())
+            if not cyc:
+                continue
+            rows.append({
+                "code": os.path.basename(f).split(".")[0],
+                "gain": float(cyc["gain"]),
+                "start_date": str(cyc["start_date"])[:10],
+                "end_date": str(cyc["end_date"])[:10],
+                "start_price": float(cyc["start_price"]),
+                "end_price": float(cyc["end_price"]),
+                "ongoing": bool(cyc["ongoing"]),
+                "latest_date": str(df["date"].max())[:10],
+            })
+        except Exception:  # noqa: BLE001
+            continue
+    try:
+        os.makedirs(os.path.dirname(str(CYCLE_INDEX_PATH)), exist_ok=True)
+        pd.DataFrame(rows).to_parquet(str(CYCLE_INDEX_PATH), index=False)
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"写入周期索引失败: {e}")
+        return {"rows": 0, "files": len(files), "ok": False}
+    logger.info(f"周期索引已落盘：{len(rows)}/{len(files)} 只 → {CYCLE_INDEX_PATH}")
+    return {"rows": len(rows), "files": len(files), "ok": True}
 
 
 def _update_names(codes, workers: int = 4):
@@ -294,42 +421,85 @@ def build(codes, days: int = 400, workers: int = 8, max_codes: int = None,
     if fetch_names and ok_codes:
         _update_names(ok_codes, workers=workers)
 
+    # 新抓到数据 → 刷新周期索引（页面只读索引，不在请求里逐只算 ZigZag）
+    if stats["ok"]:
+        try:
+            stats["index"] = build_cycle_index()
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"刷新周期索引失败（不影响抓取）: {e}")
+
     stats["elapsed"] = round(time.time() - started, 1)
     logger.info(f"个股日线抓取完成：候选 {stats['candidates']} / 新增 {stats['ok']} / "
                 f"失败 {stats['failed']} / 跳过 {stats['skipped']} / {stats['elapsed']}s")
     return stats
 
 
-def enrich_for_signal_sectors(max_codes: int = 600, workers: int = 8,
-                              budget: float = 150.0) -> dict:
-    """管线入口：抓取「买入/持有」信号行业的成分股日线（限时、增量、绝不抛错）。"""
+def prioritized_universe() -> list:
+    """全市场个股，但把「买入/持有」信号行业成分股排在前面。
+
+    这样限时抓取的首轮就能覆盖当前页面要展示的行业，剩余代码在后续管线
+    轮次里增量补齐；即使预算耗尽，页面也不会一片空白。
+    """
+    first = signal_sector_universe()
+    seen = set(first)
+    rest = [c for c in full_market_universe() if c not in seen]
+    return first + rest
+
+
+def _cached_stock_count() -> int:
     try:
-        codes = signal_sector_universe()
+        d = os.path.join(str(PARQUET_DIR), "stock_hist")
+        return len([f for f in os.listdir(d) if f.endswith(".parquet")]) if os.path.isdir(d) else 0
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def enrich_stock_hist(workers: int = 10, budget: float = None) -> dict:
+    """管线入口：全市场个股日线增量抓取（限时、绝不抛错）。
+
+    首次（缓存 < 1000 只）给 420s 预算一次抓大半，之后每轮 150s 增量补齐；
+    实测 10 并发约 12 只/秒，5600 只首轮即可基本抓完。
+    """
+    try:
+        codes = prioritized_universe()
         if not codes:
-            logger.info("无买入/持有信号行业成分股可抓，跳过个股日线任务")
+            logger.info("全市场股票清单为空，跳过个股日线任务")
             return {"candidates": 0, "ok": 0, "failed": 0, "skipped": 0, "elapsed": 0.0}
-        return build(codes, max_codes=max_codes, workers=workers, budget=budget)
+        if budget is None:
+            budget = 420.0 if _cached_stock_count() < 1000 else 150.0
+        return build(codes, workers=workers, budget=budget)
     except Exception as e:  # noqa: BLE001
         logger.warning(f"个股日线任务失败（不影响主管线）: {e}")
         return {"candidates": 0, "ok": 0, "failed": 0, "skipped": 0, "elapsed": 0.0}
 
 
+def enrich_for_signal_sectors(max_codes: int = 600, workers: int = 8,
+                              budget: float = 150.0) -> dict:
+    """兼容旧入口：现统一走全市场增量抓取。"""
+    return enrich_stock_hist(workers=max(8, int(workers)), budget=budget)
+
+
 def main():
     ap = argparse.ArgumentParser(description="抓取个股日线并落 parquet")
-    ap.add_argument("--codes", default="", help="逗号分隔的股票代码；留空按信号行业")
-    ap.add_argument("--all", action="store_true", help="全市场（配置内全部股票）")
+    ap.add_argument("--codes", default="", help="逗号分隔的股票代码；留空默认全市场（信号行业优先）")
+    ap.add_argument("--signal-only", action="store_true", help="只抓买入/持有信号行业成分股")
+    ap.add_argument("--index-only", action="store_true", help="不抓行情，只重算周期索引")
     ap.add_argument("--max-codes", type=int, default=0, help="本次最多抓多少只（0=不限）")
     ap.add_argument("--days", type=int, default=400, help="回溯自然日数（默认 400）")
-    ap.add_argument("--workers", type=int, default=8, help="并发数（默认 8）")
-    ap.add_argument("--budget", type=float, default=300.0, help="时间预算秒（默认 300）")
+    ap.add_argument("--workers", type=int, default=10, help="并发数（默认 10）")
+    ap.add_argument("--budget", type=float, default=420.0, help="时间预算秒（默认 420）")
     args = ap.parse_args()
+
+    if args.index_only:
+        print(json.dumps(build_cycle_index(), ensure_ascii=False))
+        return
 
     if args.codes.strip():
         codes = [c.strip() for c in args.codes.split(",") if c.strip()]
-    elif args.all:
-        codes = [str(c) for c in _load_json("stock_industry_em.json").keys()]
-    else:
+    elif args.signal_only:
         codes = signal_sector_universe()
+    else:
+        codes = prioritized_universe()
 
     stats = build(codes, days=args.days, workers=args.workers,
                   max_codes=(args.max_codes or None), budget=args.budget)

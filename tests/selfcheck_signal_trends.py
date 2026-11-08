@@ -77,12 +77,25 @@ def test_swing_cycle():
 # 2. 抓取模块：离线映射与归一化
 # ============================================================
 def test_build_stock_hist():
-    from data.build_stock_hist import _normalize, offline_sector_components, build
+    from data.build_stock_hist import (
+        _normalize, offline_sector_components, build, full_market_universe,
+        prioritized_universe, _load_json,
+    )
 
     m = offline_sector_components(["881272", "881155", "881135"])
     check("离线映射：软件开发成分股非空", len(m.get("881272", [])) > 10,
           f"{len(m.get('881272', []))} 只")
-    check("离线映射：未收录板块返回空列表不报错", m.get("881135") == [], "")
+    check("合并映射补齐了原先缺的「纺织制造」", len(m.get("881135", [])) > 0,
+          f"{len(m.get('881135', []))} 只")
+
+    all_u = _load_json("em_industry_universe.json")
+    full_map = offline_sector_components(list(all_u.keys()))
+    covered = sum(1 for v in full_map.values() if v)
+    check("离线映射覆盖全部 881 板块", covered == len(all_u), f"{covered}/{len(all_u)}")
+    check("全市场股票清单 >5000 只", len(full_market_universe()) > 5000,
+          f"{len(full_market_universe())} 只")
+    check("全市场候选包含信号行业成分股且不重复",
+          len(prioritized_universe()) == len(set(prioritized_universe())), "")
 
     raw = pd.DataFrame({"日期": ["2026-11-05", "2026-11-06"],
                         "收盘": [10.0, 10.5], "最高": [10.2, 10.6],
@@ -171,9 +184,21 @@ def test_render(tmp: str):
          "raw_state": "⑨底背离", "trend": "下跌"},
         {"sector_code": "881149", "sector_name": "铁路公路", "state": "②稳健上行",
          "raw_state": "②稳健上行", "trend": "上涨"},
-        {"sector_code": "881101", "sector_name": "种植业", "state": "⑧下跌中继",
-         "raw_state": "⑧下跌中继", "trend": "下跌"},
+        # 确认版是「下跌中继」，原始版却是「⑨底背离」→ 应作为「仅原始版」补进来
+        {"sector_code": "881101", "sector_name": "种植业与林业", "state": "⑧下跌中继",
+         "raw_state": "⑨底背离", "trend": "下跌"},
     ])
+
+    # 让所有行业的成分股都指向 fixture 里的 5 只，验证「每个行业各自前5只」
+    fixture_codes = ["600001", "600002", "600003", "600004", "600005"]
+    rot.offline_sector_components = lambda codes: {str(c): list(fixture_codes) for c in codes}
+
+    rows = rot._signal_sector_rows(state_df)
+    check("信号行业清单含确认版 3 个 + 仅原始版 1 个",
+          len(rows) == 4 and sum(1 for r in rows if r["source"] == "raw_only") == 1,
+          str([(r["name"], r["source"]) for r in rows]))
+    check("确认版已有的行业不重复出现",
+          len({r["code"] for r in rows}) == 4, "")
 
     ok = True
     try:
@@ -186,13 +211,17 @@ def test_render(tmp: str):
     check("出现「买入/持有信号行业走势」区块", "买入 / 持有信号行业走势" in text, "")
     check("买入/持有行业被列出（铁路公路/软件开发/银行）",
           all(k in text for k in ("铁路公路", "软件开发", "银行")), "")
-    check("下跌中继行业不被列出", "种植业" not in text, "")
-    check("个股榜单区块出现", "上一轮上涨周期涨幅" in text, "")
-    check("只列 >100% 的三只，60%/40% 被排除",
+    check("原始版独有的买入行业也进图（种植业与林业）", "种植业与林业" in text, "")
+    check("原始版独有行业带「仅原始版」标注", "仅原始版" in text, "")
+    check("出现「每个信号行业的前 5 只翻倍股」区块", "每个信号行业的前 5 只" in text, "")
+    check("每个行业只列 >100% 的三只，60%/40% 被排除",
           all(k in text for k in ("翻倍甲", "翻倍乙", "翻倍丙"))
           and "半倍丁" not in text and "小涨戊" not in text, "")
-    check("个股图 + 行业图都画出来了（>=3 张）", len(figs) >= 3, f"{len(figs)} 张")
+    check("个股图 + 行业图都画出来了（>=6 张）", len(figs) >= 6, f"{len(figs)} 张")
 
+    cycles, cov = rot._scan_all_cycles()
+    check("全市场周期扫描返回代码→周期映射",
+          len(cycles) == 5 and cycles["600001"]["gain"] > 2.0, str(list(cycles)))
     g, cov = rot._scan_cycle_gainers()
     check("扫描结果按涨幅降序",
           [round(float(x["gain"]), 2) for x in g] == [2.5, 1.8, 1.2],
@@ -236,11 +265,21 @@ def test_empty_cache(tmp: str):
 
 
 def test_bootstrap_trigger(tmp: str):
-    """个股日线为空时的自动补齐触发（app._maybe_bootstrap_stock_hist）。"""
+    """个股日线覆盖不足时的自动补齐触发（app._maybe_bootstrap_stock_hist）。"""
+    from contextlib import ExitStack
+    from pathlib import Path
     from unittest import mock
     import dashboard.app as app
 
-    def _run(persist_dir, has_file=False):
+    class _T:
+        def __init__(self, target=None, daemon=None):
+            self.target = target
+
+        def start(self):
+            if self.target:
+                self.target()
+
+    def _run(persist_dir, has_file=False, cached_count=None):
         pdir = os.path.join(persist_dir, "parquet")
         sdir = os.path.join(pdir, "stock_hist")
         os.makedirs(sdir, exist_ok=True)
@@ -248,36 +287,75 @@ def test_bootstrap_trigger(tmp: str):
             pd.DataFrame({"date": ["2026-11-06"], "close": [10.0]}).to_parquet(
                 os.path.join(sdir, "600001.parquet"), index=False)
         calls = {"n": 0}
-        with mock.patch("config.settings.PARQUET_DIR", type("P", (), {"__fspath__": lambda s: pdir, "__truediv__": lambda s, k: __import__("pathlib").Path(pdir) / k})()), \
-             mock.patch("config.settings.PERSIST_DIR", __import__("pathlib").Path(persist_dir)), \
-             mock.patch.object(app, "_load_progress", return_value={}), \
-             mock.patch.object(app, "_background_pipeline_run",
-                               side_effect=lambda: calls.__setitem__("n", calls["n"] + 1)), \
-             mock.patch.object(app, "threading") as mt:
-            class _T:
-                def __init__(self, target=None, daemon=None):
-                    self.target = target
+        fake_parquet_dir = type(
+            "P", (),
+            {"__fspath__": lambda s: pdir,
+             "__truediv__": lambda s, k: Path(pdir) / k})()
 
-                def start(self):
-                    if self.target:
-                        self.target()
+        with ExitStack() as stack:
+            stack.enter_context(mock.patch("config.settings.PARQUET_DIR", fake_parquet_dir))
+            stack.enter_context(mock.patch("config.settings.PERSIST_DIR", Path(persist_dir)))
+            stack.enter_context(mock.patch.object(app, "_load_progress", return_value={}))
+            stack.enter_context(mock.patch.object(
+                app, "_background_pipeline_run",
+                side_effect=lambda: calls.__setitem__("n", calls["n"] + 1)))
+            mt = stack.enter_context(mock.patch.object(app, "threading"))
+            if cached_count is not None:
+                stack.enter_context(mock.patch.object(
+                    app, "_stock_hist_cached_count", return_value=cached_count))
             mt.Thread.side_effect = lambda target=None, daemon=None: _T(target, daemon)
             app._maybe_bootstrap_stock_hist()
-        return calls["n"], os.path.exists(os.path.join(persist_dir, ".stock_hist_bootstrap_at"))
+        return calls["n"], os.path.exists(os.path.join(persist_dir, ".stock_hist_bootstrap_v2_at"))
 
     empty_dir = os.path.join(tmp, "boot_empty")
     os.makedirs(empty_dir, exist_ok=True)
     n1, marked = _run(empty_dir)
     check("缓存为空 → 自动触发一次后台管线", n1 == 1, f"触发 {n1} 次")
-    check("触发后写入 24h 节流标记", marked, "")
+    check("触发后写入 24h 节流标记（v2）", marked, "")
 
     n2, _ = _run(empty_dir)
     check("标记新鲜期内不重复触发", n2 == 0, f"触发 {n2} 次")
 
     has_dir = os.path.join(tmp, "boot_has")
     os.makedirs(has_dir, exist_ok=True)
-    n3, _ = _run(has_dir, has_file=True)
-    check("已有个股缓存 → 不触发", n3 == 0, f"触发 {n3} 次")
+    n3, _ = _run(has_dir, has_file=True, cached_count=6000)
+    check("全市场覆盖足够 → 不触发", n3 == 0, f"触发 {n3} 次")
+
+    partial = os.path.join(tmp, "boot_partial")
+    os.makedirs(partial, exist_ok=True)
+    n4, _ = _run(partial, has_file=True, cached_count=393)
+    check("仅有信号行业 393 只（口径升级后覆盖不足）→ 重新触发", n4 == 1,
+          f"触发 {n4} 次")
+
+
+def test_cycle_index(tmp: str):
+    """索引落盘 + 页面优先读索引（全市场时不在请求里逐只算）。"""
+    from pathlib import Path
+    from unittest import mock
+    import importlib
+    import config.settings as settings
+    import data.build_stock_hist as bsh
+    import dashboard.views.rotation as rot
+
+    os.environ["PERSISTENT_STORAGE_DIR"] = tmp
+    importlib.reload(settings)
+    importlib.reload(bsh)
+    importlib.reload(rot)
+
+    idx = os.path.join(tmp, "parquet", "cache", "stock_cycles.parquet")
+    with mock.patch.object(bsh, "CYCLE_INDEX_PATH", Path(idx)), \
+         mock.patch.object(bsh, "PARQUET_DIR", Path(os.path.join(tmp, "parquet"))):
+        res = bsh.build_cycle_index()
+    check("周期索引落盘成功", bool(res.get("ok")) and res.get("rows") == 5,
+          str(res))
+    check("索引文件存在", os.path.exists(idx), "")
+
+    cycles, cov = rot._scan_all_cycles()
+    check("页面从索引读取（index=True）", cov.get("index") is True, str(cov))
+    check("索引里 5 只周期涨幅正确",
+          len(cycles) == 5 and abs(cycles["600001"]["gain"] - 2.5) < 0.01,
+          str({k: round(v["gain"], 2) for k, v in cycles.items()}))
+    check("覆盖统计带数据截至日", bool(cov.get("latest")), str(cov))
 
 
 def main():
@@ -305,6 +383,9 @@ def main():
 
     print("\n[5] 个股日线为空时自动补齐触发")
     test_bootstrap_trigger(tmp)
+
+    print("\n[6] 周期索引（页面只读索引，不在请求里硬算 ZigZag）")
+    test_cycle_index(tmp)
 
     print("\n" + "=" * 70)
     print(f"结果: {len(PASS)} PASS / {len(FAIL)} FAIL")

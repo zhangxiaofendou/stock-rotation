@@ -364,34 +364,44 @@ def _maybe_auto_refresh_on_stale():
         logger.warning("启动自动刷新判断失败", exc_info=True)
 
 
-def _stock_hist_is_empty() -> bool:
-    """个股日线缓存是否为空（「上一轮上涨周期」榜单依赖它）。"""
+FULL_MARKET_MIN_STOCKS = 3000   # 全市场约 5659 只；低于此数视为覆盖不足
+
+
+def _stock_hist_cached_count() -> int:
+    """个股日线缓存里已有多少只（每个信号行业的前 5 只榜单依赖它）。"""
     try:
         from config.settings import PARQUET_DIR
         d = PARQUET_DIR / "stock_hist"
         if not d.is_dir():
-            return True
-        return not any(f.endswith(".parquet") for f in os.listdir(d))
+            return 0
+        return sum(1 for f in os.listdir(d) if f.endswith(".parquet"))
     except Exception:  # noqa: BLE001
-        return False
+        return 0
+
+
+def _stock_hist_is_empty() -> bool:
+    """兼容旧调用：缓存是否为空。"""
+    return _stock_hist_cached_count() == 0
 
 
 def _maybe_bootstrap_stock_hist():
     """个股日线缓存为空时，自动跑一次后台管线补齐（24h 节流，持久标记）。
 
-    背景（2026-11-08）：九宫格下方的「上一轮上涨周期翻倍个股」榜单需要个股日线，
-    而项目此前从未落盘过个股日线。这里复用后台管线（末尾含个股抓取步骤），
-    用户无需手动点按钮也能自动补上；抓到数据后本函数自然不再触发。
+    背景（2026-11-08）：九宫格下方的「每个行业前 5 只翻倍股」榜单需要个股日线，
+    而项目此前从未落盘过个股日线。这里复用后台管线（末尾含全市场个股抓取步骤），
+    用户无需手动点按钮也能自动补上；覆盖足够后本函数自然不再触发。
 
-    节流标记落在持久卷，Reboot 后仍有效，避免「抓不到就频繁重跑」。
+    覆盖率判定：缓存少于 ``FULL_MARKET_MIN_STOCKS`` 只就补一次（不要求全空），
+    因为 2026-11-08 把候选池从「信号行业成分股」扩成了全市场，旧版只抓了约 400 只。
+    节流标记带版本号（v2），保证这次口径升级会重新触发一次。
     """
     try:
         if _load_progress().get("status") == "running":
             return
-        if not _stock_hist_is_empty():
+        if _stock_hist_cached_count() >= FULL_MARKET_MIN_STOCKS:
             return
         from config.settings import PERSIST_DIR
-        marker = PERSIST_DIR / ".stock_hist_bootstrap_at"
+        marker = PERSIST_DIR / ".stock_hist_bootstrap_v2_at"
         try:
             if marker.exists() and (time.time() - marker.stat().st_mtime) < 24 * 3600:
                 return
@@ -401,7 +411,7 @@ def _maybe_bootstrap_stock_hist():
             marker.write_text(datetime.datetime.now().isoformat(timespec="seconds"))
         except Exception:  # noqa: BLE001
             pass
-        logger.info("个股日线缓存为空，自动触发一次后台管线补齐（含个股抓取步骤）")
+        logger.info("个股日线覆盖不足，自动触发一次后台管线补齐全市场（含个股抓取步骤）")
         threading.Thread(target=_background_pipeline_run, daemon=True).start()
     except Exception:  # noqa: BLE001
         logger.warning("个股日线自动补齐判断失败", exc_info=True)

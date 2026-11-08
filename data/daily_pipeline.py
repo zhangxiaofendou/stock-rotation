@@ -685,8 +685,11 @@ def main():
 
         # 10. 个股日线（「上一轮上涨周期」榜单用）：限时增量抓取，绝不拖垮主管线
         try:
-            from data.build_stock_hist import enrich_for_signal_sectors
-            st_stats = enrich_for_signal_sectors()
+            from data.build_stock_hist import enrich_stock_hist, build_cycle_index, CYCLE_INDEX_PATH
+            st_stats = enrich_stock_hist()
+            # 索引缺失（例如首次抓完但写索引失败）时补建，页面永远不用逐只算 ZigZag
+            if not os.path.exists(str(CYCLE_INDEX_PATH)):
+                build_cycle_index()
             steps.append(
                 f"个股日线: +{st_stats.get('ok', 0)}"
                 f"/跳过{st_stats.get('skipped', 0)}"
