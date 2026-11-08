@@ -308,6 +308,11 @@ def main():
           "选择行业查看板块与个股详情" not in rsrc
           and "render_sector_picker" not in rsrc
           and "render_stock_drill" not in rsrc, "")
+    # 2026-11-08 用户要求：「按状态切换筛选」维度整块移除（热力图点格子为唯一筛选入口）
+    check("「按状态切换筛选」维度已移除",
+          "🔄 按状态切换筛选" not in rsrc
+          and "render_transition_picker" not in rsrc
+          and "merge_transition_picker" not in rsrc, "")
 
     def render_heatmap(frame):
         md2, cap2 = [], []

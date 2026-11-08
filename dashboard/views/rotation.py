@@ -24,11 +24,7 @@ from dashboard.components.state_card import (
     STATE_COLORS, STATE_EMOJI,
     get_state_signal, get_state_signal_color, get_signal_legend,
 )
-from dashboard.components.drill_pickers import (
-    render_transition_picker,
-)
-# 个股下钻（stock_drill）已从本页移除（2026-11-08 用户要求删除该区域），
-# 不再 import：该模块会连带拉入成分股/行情等网络依赖，避免无谓加载。
+# 「按状态切换筛选」维度已整块移除（2026-11-08），本页不再需要 drill_pickers。
 from dashboard.components.nav_state import persistent_tabs
 from signal_tracker.performance import get_sector_signal_summary
 from ai.consensus import compute_sector_consensus
@@ -560,9 +556,9 @@ def _render_kline_chart(kline_df: pd.DataFrame, sector_name: str):
 def _select_heatmap_state(state_label: str):
     """九宫格状态按钮回调：在控件创建前同步筛选状态，避免会话状态写入异常。"""
     st.session_state["rotation_hm_state"] = state_label
-    st.session_state["rotation_merge_filter"] = "🎯 按九宫格状态筛选"
-    # 行业选择器候选集已经切换，清空旧行业，避免保留状态切换模式下的选项。
+    # 行业选择器已随「按状态切换筛选」一并移除（2026-11-08），旧 session 键顺手清掉。
     st.session_state.pop("merge_sector_picker", None)
+    st.session_state.pop("rotation_merge_filter", None)
 
 
 def _heatmap_diff_states(state_df: pd.DataFrame):
@@ -888,48 +884,27 @@ def render():
 
 
     def _render_heatmap_tab(state_df, score_df):
-        """九宫格热力图页签（已合并「板块详情」）。
+        """九宫格热力图页签。
 
-        点击热力图方块即可按状态筛选板块；亦可在下方切换「按状态切换筛选」。
-        选中具体板块后，下方联动渲染其完整详情。
+        点击热力图方块即可按状态筛选板块（唯一筛选入口）。
+        「按状态切换筛选」维度已按用户要求整块移除（2026-11-08）。
         """
-        st.subheader("板块筛选与详情")
-        st.caption("选择筛选维度后查看匹配板块，并进一步打开完整详情")
+        st.subheader("九宫格板块分布热力图")
+        render_src_badge("ths", "derived", base=["ths_kline"])
+        st.caption("横轴：RS动量方向 | 纵轴：价格趋势方向　·　点击方块按状态筛选板块")
+        _render_heatmap_clickable(state_df)
 
-        # 筛选模式置于内容上方；状态切换模式不渲染九宫格，避免重复信息干扰。
-        filter_mode = st.radio(
-            "筛选维度",
-            ["🎯 按九宫格状态筛选", "🔄 按状态切换筛选"],
-            horizontal=True,
-            key="rotation_merge_filter",
-        )
-
-        if filter_mode.startswith("🎯"):
-            st.markdown("#### 九宫格板块分布热力图")
-            render_src_badge("ths", "derived", base=["ths_kline"])
-            st.caption("横轴：RS动量方向 | 纵轴：价格趋势方向　·　点击方块按状态筛选板块")
-            _render_heatmap_clickable(state_df)
-            selected_state = st.session_state.get("rotation_hm_state")
-            # 筛选列必须跟九宫格显示的版本一致，否则「看着A版筛出B版」
-            _state_col = state_column(state_df)
-
-            if selected_state:
-                n = int((state_df[_state_col] == selected_state).sum())
-                st.info(f"已按「{selected_state}」筛选 · 共 {n} 个板块（{version_label()}）")
-                if st.button("清除状态筛选", key="rotation_hm_clear"):
-                    st.session_state["rotation_hm_state"] = None
-                    st.rerun()
-
-            matching_df = (
-                state_df[state_df[_state_col] == selected_state].copy()
-                if selected_state else state_df.copy()
-            )
-        else:
-            _, matching_df = render_transition_picker(state_df, key="merge_transition_picker")
-
-        if matching_df is None or matching_df.empty:
-            st.info("👆 请先选择筛选条件")
-            return
+        selected_state = st.session_state.get("rotation_hm_state")
+        # 筛选列必须跟九宫格显示的版本一致，否则「看着A版筛出B版」
+        _state_col = state_column(state_df)
+        if selected_state:
+            n = int((state_df[_state_col] == selected_state).sum())
+            st.info(f"已按「{selected_state}」筛选 · 共 {n} 个板块（{version_label()}）")
+            if n == 0:
+                st.caption("该状态下暂无板块；点其它格子或下方按钮清除筛选。")
+            if st.button("清除状态筛选", key="rotation_hm_clear"):
+                st.session_state["rotation_hm_state"] = None
+                st.rerun()
 
         # 2026-11-08 用户要求：本页签下方的行业下拉、板块详情、个股下钻全部删除。
         # 如需恢复，从 git 历史取回该段即可，_render_sector_detail() 仍保留在模块内未被调用。
