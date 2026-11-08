@@ -69,6 +69,52 @@ def _save_progress(state: Dict[str, Any]):
         logger.exception("写入管线进度文件失败")
 
 
+def _reap_stale_pipeline():
+    """清理「重启/重建后被遗留的 running 状态」，避免三条触发入口被死锁挡住。
+
+    后台管线是 daemon 线程：Studio 重建、Reboot、进程被杀都会让它凭空消失，
+    而进度文件（落在持久卷）里 status 会永远停在 "running"。之后
+    ``_maybe_auto_refresh_on_stale`` / ``_maybe_bootstrap_stock_hist`` /
+    ``run_manual_data_update`` 全都因 "running" 直接 return，个股日线再也不会补齐，
+    连用户手动点「刷新」都只回一句「正在运行中」。
+
+    判定：进度文件记下启动进程号；当前进程号不同即认定为上次运行遗留（重建必换新进程）。
+    旧文件没有 pid 时退回「心跳超过 30 分钟」判定，与侧栏卡死提示口径一致。
+    """
+    try:
+        state = _load_progress()
+        if state.get("status") != "running":
+            return False
+        pid = state.get("pid")
+        stuck = False
+        if pid is not None:
+            try:
+                stuck = int(pid) != os.getpid()
+            except (TypeError, ValueError):
+                stuck = True
+        else:
+            hb = state.get("last_heartbeat")
+            if hb:
+                try:
+                    dt = datetime.datetime.fromisoformat(hb)
+                    stuck = (datetime.datetime.now() - dt).total_seconds() > 1800
+                except Exception:  # noqa: BLE001
+                    stuck = True
+            else:
+                stuck = True
+        if not stuck:
+            return False
+        state["status"] = "failed"
+        state["error"] = "上次运行被重启中断（进程已不存在或心跳超时），已自动清理状态"
+        state["finished_at"] = datetime.datetime.now().isoformat(timespec="seconds")
+        _save_progress(state)
+        logger.warning("清理遗留的 running 管线状态: %s", state["error"])
+        return True
+    except Exception:  # noqa: BLE001
+        logger.warning("清理遗留管线状态失败", exc_info=True)
+        return False
+
+
 # 全局线程池：用于给联网调用套超时，避免云端网络慢/不通时卡死整个页面脚本
 _TIMEOUT_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=2)
 
@@ -106,6 +152,7 @@ def _background_pipeline_run():
             "last_heartbeat": datetime.datetime.now().isoformat(timespec="seconds"),
             "current_step": "管线启动中...",
             "error": None,
+            "pid": os.getpid(),   # 供重启后识别「遗留的 running」状态
         })
         handler = _PipelineProgressHandler()
         logging.getLogger().addHandler(handler)  # 挂到 root，捕获所有子模块日志
@@ -295,6 +342,7 @@ def run_manual_data_update() -> tuple:
     导致资金流/板块组等后续步骤总是跑不到。改为后台线程 + 进度文件轮询，
     点击按钮立即返回，管线在后台跑，前端定时 rerun 读取进度。
     """
+    _reap_stale_pipeline()   # 重建遗留的 running 不能把手动刷新也锁死
     state = _load_progress()
     if state.get("status") == "running":
         return False, "管线正在后台运行中，侧栏可见实时进度，请耐心等待（约 5–10 分钟）。"
@@ -385,7 +433,7 @@ def _stock_hist_is_empty() -> bool:
 
 
 def _maybe_bootstrap_stock_hist():
-    """个股日线缓存为空时，自动跑一次后台管线补齐（24h 节流，持久标记）。
+    """个股日线覆盖不足时，自动跑一次后台管线补齐（10 分钟节流，持久标记）。
 
     背景（2026-11-08）：九宫格下方的「每个行业前 5 只翻倍股」榜单需要个股日线，
     而项目此前从未落盘过个股日线。这里复用后台管线（末尾含全市场个股抓取步骤），
@@ -393,9 +441,15 @@ def _maybe_bootstrap_stock_hist():
 
     覆盖率判定：缓存少于 ``FULL_MARKET_MIN_STOCKS`` 只就补一次（不要求全空），
     因为 2026-11-08 把候选池从「信号行业成分股」扩成了全市场，旧版只抓了约 400 只。
-    节流标记带版本号（v2），保证这次口径升级会重新触发一次。
+    节流标记带版本号（v2），保证口径升级会重新触发一次。
+
+    **为何是 10 分钟而不是 24 小时**（2026-11-08 晚修复）：全市场抓取要 4–8 分钟，
+    期间若 Studio 重建 / Reboot 会直接杀掉后台线程；24h 硬节流会让「抓了一半」永久
+    卡住不再重试。改为「只要覆盖仍不足就每 10 分钟再补一轮」，增量抓取会接着上次的
+    进度走，直到覆盖达标后本函数自然不再触发。
     """
     try:
+        _reap_stale_pipeline()
         if _load_progress().get("status") == "running":
             return
         if _stock_hist_cached_count() >= FULL_MARKET_MIN_STOCKS:
@@ -403,7 +457,7 @@ def _maybe_bootstrap_stock_hist():
         from config.settings import PERSIST_DIR
         marker = PERSIST_DIR / ".stock_hist_bootstrap_v2_at"
         try:
-            if marker.exists() and (time.time() - marker.stat().st_mtime) < 24 * 3600:
+            if marker.exists() and (time.time() - marker.stat().st_mtime) < 600:
                 return
         except Exception:  # noqa: BLE001
             pass
@@ -534,6 +588,23 @@ def _render_run_observability():
         st.info("暂无管线运行记录")
 
     st.caption(f"📅 下次计划运行：{info.get('next_run')}")
+
+    # 个股日线 / 周期索引覆盖：直接决定「每个行业前 5 只翻倍股」榜单能否出数据。
+    # 云端持久卷与本地不互通、需从零抓取，把这个数字摆出来避免用户盲等。
+    try:
+        from config.settings import PARQUET_DIR
+        from data.build_stock_hist import full_market_universe
+        _n = _stock_hist_cached_count()
+        _total = len(full_market_universe())
+        _idx = (PARQUET_DIR / "cache" / "stock_cycles.parquet").exists()
+        _ok = _n >= FULL_MARKET_MIN_STOCKS and _idx
+        st.caption(
+            f"📦 个股日线 **{_n}/{_total}** 只 · 周期索引 "
+            f"{'✅ 已生成' if _idx else '⏳ 生成中'} "
+            f"{'（榜单已就绪）' if _ok else '（后台增量补齐中，约 5–8 分钟）'}"
+        )
+    except Exception:  # noqa: BLE001
+        pass
 
 
 # ============================================================
@@ -734,10 +805,14 @@ def main():
     except Exception:
         logger.warning("启动恢复 parquet 镜像失败（走原自动刷新逻辑）", exc_info=True)
 
+    # 重建会杀掉后台 daemon 线程，进度文件可能遗留 status="running"；
+    # 先清掉，否则下面两个自动触发入口（以及用户手动刷新）全被死锁挡住。
+    _reap_stale_pipeline()
+
     # Reboot/重部署后 Git seed 会覆盖本地最新 parquet，自动恢复到最新数据
     _maybe_auto_refresh_on_stale()
 
-    # 个股日线为空的首次部署：自动跑一次管线补齐（榜单依赖，24h 节流）
+    # 个股日线覆盖不足：每 10 分钟补一轮直到全市场抓齐（榜单依赖）
     _maybe_bootstrap_stock_hist()
 
     # 启动时确保板块宇宙(同花顺行业)就绪，并刷新 SQLite 板块元数据

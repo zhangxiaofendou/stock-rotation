@@ -13,6 +13,7 @@
 运行：python tests/selfcheck_signal_trends.py
 退出码 0 = 全 PASS，非 0 = 有 FAIL。无 pytest 依赖。
 """
+import datetime
 import json
 import os
 import shutil
@@ -385,10 +386,17 @@ def test_bootstrap_trigger(tmp: str):
     os.makedirs(empty_dir, exist_ok=True)
     n1, marked = _run(empty_dir)
     check("缓存为空 → 自动触发一次后台管线", n1 == 1, f"触发 {n1} 次")
-    check("触发后写入 24h 节流标记（v2）", marked, "")
+    check("触发后写入节流标记（v2）", marked, "")
 
     n2, _ = _run(empty_dir)
-    check("标记新鲜期内不重复触发", n2 == 0, f"触发 {n2} 次")
+    check("标记新鲜期内（10 分钟内）不重复触发", n2 == 0, f"触发 {n2} 次")
+
+    # 关键回归：重建打断抓取后，不能因 24h 硬节流永久卡住
+    mp = os.path.join(empty_dir, ".stock_hist_bootstrap_v2_at")
+    old = datetime.datetime.now().timestamp() - 660
+    os.utime(mp, (old, old))
+    n5, _ = _run(empty_dir)
+    check("标记超过 10 分钟且覆盖仍不足 → 自动再补一轮", n5 == 1, f"触发 {n5} 次")
 
     has_dir = os.path.join(tmp, "boot_has")
     os.makedirs(has_dir, exist_ok=True)
@@ -400,6 +408,58 @@ def test_bootstrap_trigger(tmp: str):
     n4, _ = _run(partial, has_file=True, cached_count=393)
     check("仅有信号行业 393 只（口径升级后覆盖不足）→ 重新触发", n4 == 1,
           f"触发 {n4} 次")
+
+
+def test_stale_pipeline_reap(tmp: str):
+    """重建遗留的 running 状态必须自动清理（否则补齐 + 手动刷新全被锁死）。"""
+    from pathlib import Path
+    from unittest import mock
+    import dashboard.app as app
+
+    p = Path(tmp) / "stale_progress.json"
+
+    def _write(d):
+        p.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+
+    def _read():
+        return json.loads(p.read_text(encoding="utf-8"))
+
+    with mock.patch.object(app, "PIPELINE_PROGRESS_PATH", p), \
+         mock.patch.object(app, "LOG_DIR", Path(tmp)):
+        now = datetime.datetime.now().isoformat(timespec="seconds")
+        old = (datetime.datetime.now() - datetime.timedelta(hours=2)).isoformat(timespec="seconds")
+
+        _write({"status": "running", "pid": -999, "last_heartbeat": now})
+        check("重建后进程号不同 → 立即清理遗留 running",
+              app._reap_stale_pipeline() is True, "")
+        check("清理后状态改为 failed 并写明原因",
+              _read().get("status") == "failed" and "重启中断" in _read().get("error", ""),
+              str(_read())[:80])
+
+        _write({"status": "running", "pid": os.getpid(), "last_heartbeat": now})
+        check("同一进程内正常 running 不被误杀",
+              app._reap_stale_pipeline() is False and _read().get("status") == "running", "")
+
+        _write({"status": "running", "last_heartbeat": old})
+        check("旧格式无 pid + 心跳超时 → 按 30 分钟口径清理",
+              app._reap_stale_pipeline() is True, "")
+
+        _write({"status": "running", "last_heartbeat": now})
+        check("旧格式无 pid 但心跳新鲜 → 不误伤",
+              app._reap_stale_pipeline() is False, "")
+
+        _write({"status": "running", "pid": -999, "last_heartbeat": now})
+
+        class _T:
+            def __init__(self, target=None, daemon=None):
+                pass
+
+            def start(self):
+                pass
+
+        with mock.patch.object(app.threading, "Thread", _T):
+            started, msg = app.run_manual_data_update()
+        check("遗留 running 不再锁死「手动刷新全部数据」", started is True, msg[:40])
 
 
 def test_cycle_index(tmp: str):
@@ -507,6 +567,9 @@ def main():
 
     print("\n[7] 小图 + 点击放大")
     test_zoom()
+
+    print("\n[8] 重建遗留 running 状态清理 + 补齐重试")
+    test_stale_pipeline_reap(tmp)
 
     print("\n" + "=" * 70)
     print(f"结果: {len(PASS)} PASS / {len(FAIL)} FAIL")
