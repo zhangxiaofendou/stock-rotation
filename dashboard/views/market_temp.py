@@ -167,6 +167,25 @@ def load_market_data(use_raw: bool = False):
     return market_status, state_df, state_dist, up_count, down_count, flat_count, group_stats, breadth_lists
 
 
+def sort_items_by_pct(items, reverse: bool = True):
+    """按最近交易日涨跌幅排序「(板块名, 涨跌幅, 代码)」列表。
+
+    reverse=True（默认）为涨幅降序：涨得最多的在前，跌得最多的在最后；
+    与「涨幅榜」直觉一致。涨跌幅缺失（None/NaN/非数字）的板块统一排到末尾，
+    不会因为缺数据被当成 0% 混进中间。返回新列表，不改入参。
+    """
+    def _key(item):
+        try:
+            v = float(item[1])
+        except (TypeError, ValueError, IndexError):
+            return (1, 0.0)          # 缺失 → 永远排最后
+        if v != v:                    # NaN
+            return (1, 0.0)
+        return (0, -v if reverse else v)
+
+    return sorted(items, key=_key)
+
+
 def build_breadth_hover_text(items, per_line: int = 6) -> str:
     """把「(板块名, 当日涨跌幅, 代码)」列表拼成 Plotly 悬浮用的 HTML 文本。
 
@@ -309,7 +328,8 @@ def _render_market_overview():
         data = []
         for stt in ALL_STATES:
             codes = sdf[sdf[col] == stt]["sector_code"].tolist()
-            items = [(get_sector_name(c), pct_map.get(str(c)), str(c)) for c in codes]
+            items = sort_items_by_pct(
+                [(get_sector_name(c), pct_map.get(str(c)), str(c)) for c in codes])
             sectors_text = build_breadth_hover_text(items, per_line=4) if items else "—"
             data.append({"state": stt, "count": len(codes),
                          "color": STATE_COLORS.get(stt, "#9E9E9E"), "sectors": sectors_text})
@@ -320,7 +340,8 @@ def _render_market_overview():
         data = []
         for stt in ALL_STATES:
             codes = dist.get(stt, [])
-            items = [(get_sector_name(c), pct_map.get(str(c)), str(c)) for c in codes]
+            items = sort_items_by_pct(
+                [(get_sector_name(c), pct_map.get(str(c)), str(c)) for c in codes])
             sectors_text = build_breadth_hover_text(items, per_line=4) if items else "—"
             data.append({"state": stt, "count": len(codes),
                          "color": STATE_COLORS.get(stt, "#9E9E9E"), "sectors": sectors_text})

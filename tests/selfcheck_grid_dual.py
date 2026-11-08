@@ -221,6 +221,9 @@ def main():
           "pct_map = {}" in mtsrc and 'breadth_lists.get(_cat, [])' in mtsrc, "")
     check("悬浮列表复用 build_breadth_hover_text（名称+涨幅）",
           "build_breadth_hover_text(items, per_line=4)" in mtsrc, "")
+    check("悬浮列表按涨幅排序（sort_items_by_pct）",
+          "items = sort_items_by_pct(" in mtsrc
+          and "def sort_items_by_pct(" in mtsrc, "")
 
     # ---- 7. 持仓页双版本 + 同格清单 ----
     print("\n[7] 持仓页")

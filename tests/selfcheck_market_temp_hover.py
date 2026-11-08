@@ -26,8 +26,10 @@ _STUB = None
 # _build_dist_from_dict 两个 helper 构建（返回含 "sectors" 的 dict），柱状图与饼图
 # 共用，故"修复前"变体只剥离【饼图那行 customdata】（悬停功能本身），
 # 绝不能剥离 sectors 构建块，否则柱状图 dist_df["sectors"] 会 KeyError。
-# 2026-11-08：列表改为「行业名 + 最近交易日涨幅」，统一复用 build_breadth_hover_text。
-NEW_DIST_BLOCK = '''            items = [(get_sector_name(c), pct_map.get(str(c)), str(c)) for c in codes]
+# 2026-11-08：列表改为「行业名 + 最近交易日涨幅」，统一复用 build_breadth_hover_text，
+# 并按涨幅降序排序（sort_items_by_pct）。
+NEW_DIST_BLOCK = '''            items = sort_items_by_pct(
+                [(get_sector_name(c), pct_map.get(str(c)), str(c)) for c in codes])
             sectors_text = build_breadth_hover_text(items, per_line=4) if items else "—"
 '''
 NEW_HOVER_BLOCK = '''            customdata=[[s] for s in pie_df["sectors"]],
@@ -117,7 +119,7 @@ def main():
     _STUB = install_streamlit_stub()
     fails = 0
 
-    print("[1/3] 修复前变体（无 custom_data）悬停应不含行业名 ...")
+    print("[1/4] 修复前变体（无 custom_data）悬停应不含行业名 ...")
     old_cd = pie_customdata(load_variant(strip_hover=True))
     old_text = "" if old_cd is None else " ".join(
         str(v) for row in old_cd for v in (row if hasattr(row, "__iter__") else [row])
@@ -131,7 +133,7 @@ def main():
         print("      FAIL: 修复前居然已含行业名，测试无效")
         fails += 1
 
-    print("[2/3] 当前实现：悬停 customdata 应含全部行业名称 ...")
+    print("[2/4] 当前实现：悬停 customdata 应含全部行业名称 ...")
     _STUB.reset_mock()  # 清掉第1步的调用记录，避免捞到旧变体的饼图
     cd = pie_customdata(load_variant())
     if cd is None:
@@ -148,7 +150,7 @@ def main():
         else:
             print(f"      OK: 通过，{len(cd)} 个扇区均携带行业列表（换行文本）")
 
-    print("[3/3] 悬停列表应逐行业显示「最近一个交易日涨幅」 ...")
+    print("[3/4] 悬停列表应逐行业显示「最近一个交易日涨幅」 ...")
     _STUB.reset_mock()
     cd3 = pie_customdata(load_variant(), with_pct=True)
     txt3 = "" if cd3 is None else " ".join(
@@ -162,7 +164,21 @@ def main():
     else:
         print("      OK: 通过，行业名后均带当日涨跌幅百分比")
 
-    print("结果：全部通过" if fails == 0 else f"结果：{3 - fails} 通过 / {fails} 失败")
+    print("[4/4] 悬停列表应按涨幅降序、缺数据排末尾 ...")
+    mod4 = load_variant()
+    items = [("A", -1.5, "1"), ("B", 2.4, "2"), ("C", None, "3"),
+             ("D", 0.0, "4"), ("E", float("nan"), "5"), ("F", -3.2, "6")]
+    ordered = [it[0] for it in mod4.sort_items_by_pct(items)]
+    if ordered != ["B", "D", "A", "F", "C", "E"]:
+        print(f"      FAIL: 排序结果错误 -> {ordered}")
+        fails += 1
+    else:
+        print("      OK: 通过，涨幅降序且 None/NaN 排最后（原列表未被修改）")
+        if [it[0] for it in items] != ["A", "B", "C", "D", "E", "F"]:
+            print("      FAIL: sort_items_by_pct 修改了入参列表")
+            fails += 1
+
+    print("结果：全部通过" if fails == 0 else f"结果：{4 - fails} 通过 / {fails} 失败")
     return 0 if fails == 0 else 1
 
 
