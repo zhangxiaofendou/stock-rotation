@@ -773,8 +773,8 @@ def _render_signal_trends(state_df: pd.DataFrame):
         return
 
     st.caption(
-        f"个股日线缓存：**{cover['files']}** 只 · 其中可判读周期 **{cover['with_cycle']}** 只 · "
-        f"数据截至 **{cover['latest'] or '—'}**"
+        f"个股日线缓存：**{cover['files']}** 只（候选池 = 买入/持有信号行业的成分股）· "
+        f"其中可判读周期 **{cover['with_cycle']}** 只 · 数据截至 **{cover['latest'] or '—'}**"
     )
 
     if not gainers:
@@ -798,12 +798,17 @@ def _render_signal_trends(state_df: pd.DataFrame):
                 if df is None or df.empty:
                     st.caption("暂无日线")
                     continue
-                win = df.tail(TREND_WINDOW_DAYS)
-                chg = (float(win["close"].iloc[-1]) / float(win["close"].iloc[0]) - 1.0
-                       if float(win["close"].iloc[0]) else 0.0)
+                # 个股图直接画「该周期」区间（过长时取末 250 根），与标注的周期涨幅对应
+                d0, d1 = str(g["start_date"])[:10], str(g["end_date"])[:10]
+                seg = df[(df["date"] >= d0) & (df["date"] <= d1)]
+                if seg.empty:
+                    seg = df
+                if len(seg) > 250:
+                    seg = seg.tail(250)
+                st.caption(f"区间 {len(seg)} 个交易日")
                 st.plotly_chart(
-                    _mini_trend_chart(win["date"], win["close"],
-                                      "#E53935" if chg >= 0 else "#43A047"),
+                    _mini_trend_chart(seg["date"], seg["close"],
+                                      "#E53935" if float(g["gain"]) >= 0 else "#43A047"),
                     width="stretch",
                     key=f"cyc_{code}",
                     config={"displayModeBar": False},

@@ -175,7 +175,11 @@ def _fetch_one(code: str, days: int) -> pd.DataFrame:
 
 
 def _update_names(codes, workers: int = 4):
-    """批量取股票名称并落盘（失败静默；名称仅用于展示）。"""
+    """批量取股票名称并落盘（失败静默；名称仅用于展示）。
+
+    用东财批量列表接口 ``ulist.np/get``（``get_realtime_sector_quotes`` 封装）：
+    单只的 ``stock/get`` 接口多代码会返回空，不能用。
+    """
     try:
         from data.sources.eastmoney_source import EastMoneyLiveSource, _secid_of_stock
         pairs = [(c, _secid_of_stock(c)) for c in codes]
@@ -184,16 +188,16 @@ def _update_names(codes, workers: int = 4):
             return {}
         src = EastMoneyLiveSource()
         names = {}
-        chunk = 50
+        chunk = 200  # 东财批量接口单批上限
         for i in range(0, len(pairs), chunk):
             part = pairs[i:i + chunk]
             try:
-                items = src.get_live_quote([s for _, s in part], fields="f57,f58")
+                items = src.get_realtime_sector_quotes(secids=[s for _, s in part])
             except Exception:  # noqa: BLE001
                 continue
             for item in items or []:
-                c = str(item.get("f57") or "")
-                n = str(item.get("f58") or "")
+                c = str(item.get("code") or "")
+                n = str(item.get("name") or "")
                 if c and n:
                     names[c] = n
         if names:

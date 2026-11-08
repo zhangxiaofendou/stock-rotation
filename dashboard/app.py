@@ -364,6 +364,49 @@ def _maybe_auto_refresh_on_stale():
         logger.warning("启动自动刷新判断失败", exc_info=True)
 
 
+def _stock_hist_is_empty() -> bool:
+    """个股日线缓存是否为空（「上一轮上涨周期」榜单依赖它）。"""
+    try:
+        from config.settings import PARQUET_DIR
+        d = PARQUET_DIR / "stock_hist"
+        if not d.is_dir():
+            return True
+        return not any(f.endswith(".parquet") for f in os.listdir(d))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _maybe_bootstrap_stock_hist():
+    """个股日线缓存为空时，自动跑一次后台管线补齐（24h 节流，持久标记）。
+
+    背景（2026-11-08）：九宫格下方的「上一轮上涨周期翻倍个股」榜单需要个股日线，
+    而项目此前从未落盘过个股日线。这里复用后台管线（末尾含个股抓取步骤），
+    用户无需手动点按钮也能自动补上；抓到数据后本函数自然不再触发。
+
+    节流标记落在持久卷，Reboot 后仍有效，避免「抓不到就频繁重跑」。
+    """
+    try:
+        if _load_progress().get("status") == "running":
+            return
+        if not _stock_hist_is_empty():
+            return
+        from config.settings import PERSIST_DIR
+        marker = PERSIST_DIR / ".stock_hist_bootstrap_at"
+        try:
+            if marker.exists() and (time.time() - marker.stat().st_mtime) < 24 * 3600:
+                return
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            marker.write_text(datetime.datetime.now().isoformat(timespec="seconds"))
+        except Exception:  # noqa: BLE001
+            pass
+        logger.info("个股日线缓存为空，自动触发一次后台管线补齐（含个股抓取步骤）")
+        threading.Thread(target=_background_pipeline_run, daemon=True).start()
+    except Exception:  # noqa: BLE001
+        logger.warning("个股日线自动补齐判断失败", exc_info=True)
+
+
 @st.cache_resource
 def ensure_universe():
     """看板启动时确保板块宇宙(同花顺行业)就绪，并刷新 SQLite 板块元数据。"""
@@ -683,6 +726,9 @@ def main():
 
     # Reboot/重部署后 Git seed 会覆盖本地最新 parquet，自动恢复到最新数据
     _maybe_auto_refresh_on_stale()
+
+    # 个股日线为空的首次部署：自动跑一次管线补齐（榜单依赖，24h 节流）
+    _maybe_bootstrap_stock_hist()
 
     # 启动时确保板块宇宙(同花顺行业)就绪，并刷新 SQLite 板块元数据
     # 套线程池超时：即便个别数据源完全不通，最多卡 15s 即降级（回退缓存），

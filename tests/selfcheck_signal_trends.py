@@ -235,6 +235,51 @@ def test_empty_cache(tmp: str):
           "手动刷新全部数据" in text, "")
 
 
+def test_bootstrap_trigger(tmp: str):
+    """个股日线为空时的自动补齐触发（app._maybe_bootstrap_stock_hist）。"""
+    from unittest import mock
+    import dashboard.app as app
+
+    def _run(persist_dir, has_file=False):
+        pdir = os.path.join(persist_dir, "parquet")
+        sdir = os.path.join(pdir, "stock_hist")
+        os.makedirs(sdir, exist_ok=True)
+        if has_file:
+            pd.DataFrame({"date": ["2026-11-06"], "close": [10.0]}).to_parquet(
+                os.path.join(sdir, "600001.parquet"), index=False)
+        calls = {"n": 0}
+        with mock.patch("config.settings.PARQUET_DIR", type("P", (), {"__fspath__": lambda s: pdir, "__truediv__": lambda s, k: __import__("pathlib").Path(pdir) / k})()), \
+             mock.patch("config.settings.PERSIST_DIR", __import__("pathlib").Path(persist_dir)), \
+             mock.patch.object(app, "_load_progress", return_value={}), \
+             mock.patch.object(app, "_background_pipeline_run",
+                               side_effect=lambda: calls.__setitem__("n", calls["n"] + 1)), \
+             mock.patch.object(app, "threading") as mt:
+            class _T:
+                def __init__(self, target=None, daemon=None):
+                    self.target = target
+
+                def start(self):
+                    if self.target:
+                        self.target()
+            mt.Thread.side_effect = lambda target=None, daemon=None: _T(target, daemon)
+            app._maybe_bootstrap_stock_hist()
+        return calls["n"], os.path.exists(os.path.join(persist_dir, ".stock_hist_bootstrap_at"))
+
+    empty_dir = os.path.join(tmp, "boot_empty")
+    os.makedirs(empty_dir, exist_ok=True)
+    n1, marked = _run(empty_dir)
+    check("缓存为空 → 自动触发一次后台管线", n1 == 1, f"触发 {n1} 次")
+    check("触发后写入 24h 节流标记", marked, "")
+
+    n2, _ = _run(empty_dir)
+    check("标记新鲜期内不重复触发", n2 == 0, f"触发 {n2} 次")
+
+    has_dir = os.path.join(tmp, "boot_has")
+    os.makedirs(has_dir, exist_ok=True)
+    n3, _ = _run(has_dir, has_file=True)
+    check("已有个股缓存 → 不触发", n3 == 0, f"触发 {n3} 次")
+
+
 def main():
     print("=" * 70)
     print("买入/持有行业走势 + 上一轮上涨周期翻倍个股 自检")
@@ -257,6 +302,9 @@ def main():
 
     print("\n[4] 空数据降级")
     test_empty_cache(tmp)
+
+    print("\n[5] 个股日线为空时自动补齐触发")
+    test_bootstrap_trigger(tmp)
 
     print("\n" + "=" * 70)
     print(f"结果: {len(PASS)} PASS / {len(FAIL)} FAIL")
