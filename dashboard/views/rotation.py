@@ -463,9 +463,12 @@ def _zoomable_chart(key: str, title: str, subtitle: str, dates, closes, color: s
 
 
 def _render_signal_trends(state_df: pd.DataFrame):
-    """逐行业卡片：该行业近 60 日走势 + 该行业前 5 只「上一轮上涨周期翻倍」个股。
+    """逐行业卡片：左「行业近 60 日迷你走势」+ 右「5 只个股的数据与迷你走势」。
 
-    2026-11-08 用户要求：行业走势图与这个行业的 5 只个股**放在一起**，不再分成两个区块。
+    2026-11-08 用户要求演进：
+      ① 行业走势与该行业的 5 只个股**放在同一张卡**里（不再分成两个区块）；
+      ② 卡片内改为**左右分栏**：左边行业迷你走势，右边 5 只个股每只一格
+         （数据在上、迷你走势在下），一行扫完一个行业。
     """
     if state_df is None or state_df.empty:
         return
@@ -480,9 +483,9 @@ def _render_signal_trends(state_df: pd.DataFrame):
     st.caption(
         f"已确认版 **{n_conf}** 个　+　🔶 仅原始版（不与确认版重合）**{n_raw}** 个　·　"
         f"买入 = ⑥弱转强/⑨底背离，持有 = ②稳健上行　·　"
-        f"每张卡：上方行业近 {TREND_WINDOW_DAYS} 日收盘，下方该行业前 {STOCK_CYCLE_TOP_N} 只"
-        f"「上一轮上涨周期涨幅 > {STOCK_CYCLE_MIN_GAIN:.0%}」的个股；"
-        "均为小图，点图下「🔍 放大」查看完整坐标、MA20 与可缩放大图。"
+        f"每张卡：**左侧**行业近 {TREND_WINDOW_DAYS} 日迷你走势，**右侧**该行业前 "
+        f"{STOCK_CYCLE_TOP_N} 只「上一轮上涨周期涨幅 > {STOCK_CYCLE_MIN_GAIN:.0%}」个股"
+        "（数据 + 迷你走势各占一格）；均为小图，点图下「🔍 放大」查看完整坐标、MA20 与可缩放大图。"
     )
     if not sectors:
         st.info("当前两版都没有处于「买入 / 持有」状态的行业。")
@@ -530,60 +533,63 @@ def _render_signal_trends(state_df: pd.DataFrame):
                  f"近{TREND_WINDOW_DAYS}日 {chg * 100:+.1f}% · 翻倍股 {len(hits)} 只")
 
         with st.expander(label, expanded=(i < 3)):
-            # 上半：行业自身走势
-            st.caption(f"**行业指数** · {sec['name']} · 近 {TREND_WINDOW_DAYS} 个交易日收盘")
-            if win is None:
-                st.caption("暂无行业K线")
-            else:
-                _zoomable_chart(
-                    key=sec["code"],
-                    title=f"{sec['name']}（{sec['code']}）· 近 {TREND_WINDOW_DAYS} 个交易日",
-                    subtitle=(f"{tag}{STATE_EMOJI.get(sec['state'], '')}{sec['state']} · "
-                              f"近{TREND_WINDOW_DAYS}日 {chg * 100:+.1f}% · 收盘折线 + MA20"),
-                    dates=win["date"], closes=win["close"],
-                    color="#E53935" if chg >= 0 else "#43A047",
-                )
+            # 一行 (1 + STOCK_CYCLE_TOP_N) 列：左 1 列 = 行业迷你走势，右 N 列 = 各 1 只个股
+            # 行业列略宽（1.35）以容纳标题/放大按钮，其余等宽；gap 收紧避免左右被推开
+            cells = st.columns([1.35] + [1.0] * STOCK_CYCLE_TOP_N, gap="small")
 
-            st.divider()
+            # ---------------- 左：行业自身迷你走势 ----------------
+            with cells[0]:
+                st.caption(f"**🏭 行业** · {sec['name']} · 近 {TREND_WINDOW_DAYS} 日收盘")
+                if win is None:
+                    st.caption("暂无行业K线")
+                else:
+                    _zoomable_chart(
+                        key=sec["code"],
+                        title=f"{sec['name']}（{sec['code']}）· 近 {TREND_WINDOW_DAYS} 个交易日",
+                        subtitle=(f"{tag}{STATE_EMOJI.get(sec['state'], '')}{sec['state']} · "
+                                  f"近{TREND_WINDOW_DAYS}日 {chg * 100:+.1f}% · 收盘折线 + MA20"),
+                        dates=win["date"], closes=win["close"],
+                        color="#E53935" if chg >= 0 else "#43A047",
+                    )
+                st.caption(f"近{TREND_WINDOW_DAYS}日 **{chg * 100:+.1f}%** · "
+                           f"已扫描 {scanned}/{len(comps)} 只成分股")
 
-            # 下半：该行业前 5 只翻倍个股（与上图同卡）
-            st.caption(
-                f"**该行业前 {STOCK_CYCLE_TOP_N} 只翻倍股** · 个股自己上一轮上涨周期涨幅 "
-                f"> {STOCK_CYCLE_MIN_GAIN:.0%} · 已扫描 {scanned}/{len(comps)} 只成分股"
-            )
-            if not comps:
-                st.caption("该板块暂无离线成分股映射。")
-                continue
-            if not hits:
-                st.caption(
-                    "暂无符合条件的个股（或周期索引仍在生成中）；随后台补齐会自动更新。"
-                )
-                continue
-            cols = st.columns(STOCK_CYCLE_TOP_N)
-            for col, (code, cyc) in zip(cols, hits):
-                with col:
+            # ---------------- 右：N 只个股，每格「数据 + 迷你走势」 ----------------
+            for j in range(STOCK_CYCLE_TOP_N):
+                with cells[j + 1]:
+                    if j >= len(hits):
+                        if j == 0:
+                            if not comps:
+                                st.caption("该板块暂无离线成分股映射。")
+                            else:
+                                st.caption(
+                                    "暂无符合条件的个股（或周期索引仍在生成中）；"
+                                    "随后台补齐会自动更新。"
+                                )
+                        continue
+
+                    code, cyc = hits[j]
                     st.caption(f"**{names.get(code) or code}**（{code}）")
                     st.caption(f"周期 **{float(cyc['gain']) * 100:+.0f}%**"
                                f"{'（进行中）' if cyc.get('ongoing') else ''}")
-                    st.caption(f"{str(cyc['start_date'])[:10]} → {str(cyc['end_date'])[:10]}")
+                    d0 = str(cyc["start_date"])[:10]
+                    d1 = str(cyc["end_date"])[:10]
+                    st.caption(f"{d0[5:]} → {d1[5:]}")
                     df = _load_stock_close_series(code)
                     if df is None or df.empty:
                         st.caption("暂无日线")
                         continue
-                    d0, d1 = str(cyc["start_date"])[:10], str(cyc["end_date"])[:10]
                     seg = df[(df["date"] >= d0) & (df["date"] <= d1)]
                     if seg.empty:
                         seg = df
                     if len(seg) > 250:
                         seg = seg.tail(250)
-                    st.caption(f"区间 {len(seg)} 个交易日")
                     _zoomable_chart(
                         key=f"{sec['code']}_{code}",
                         title=f"{names.get(code) or code}（{code}）· 上一轮上涨周期",
                         subtitle=(
                             f"周期涨幅 {float(cyc['gain']) * 100:+.0f}% · "
-                            f"{str(cyc['start_date'])[:10]} → {str(cyc['end_date'])[:10]} · "
-                            f"{len(seg)} 个交易日"
+                            f"{d0} → {d1} · {len(seg)} 个交易日"
                             f"{'（进行中）' if cyc.get('ongoing') else ''}"
                         ),
                         dates=seg["date"], closes=seg["close"],

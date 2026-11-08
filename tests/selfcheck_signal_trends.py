@@ -4,7 +4,8 @@
   - model/swing_cycle.py：ZigZag 上一轮上涨周期识别（纯函数）
   - data/build_stock_hist.py：离线板块→成分股映射、中文列归一化、空输入不崩
   - rotation._scan_cycle_gainers：缓存扫描 + 「涨幅>100%」过滤 + 排序
-  - rotation._render_signal_trends：真实渲染（含 买入/持有 行业图 + 个股前5 + 空数据降级）
+  - rotation._render_signal_trends：真实渲染（左右分栏：左行业迷你走势 / 右 5 只个股
+    数据与迷你走势，逐列位置追踪验证 + 空数据降级）
 
 做法：把板块 K 线复制到临时持久目录，并造 5 只假个股（周期涨幅 250/180/120/60/40%），
 再跑真实渲染函数。这样既验证筛选/排序，又验证页面不会白屏。
@@ -168,21 +169,46 @@ def _stub_streamlit():
 def test_render(tmp: str):
     st = _stub_streamlit()
     caps, figs, labels, card_fig_counts = [], [], [], []
+    # 列位置追踪：记录每张图落在卡片内第几列，验证「行业在左、个股在右」
+    col_specs, fig_cols, cur = [], [], {"card": -1, "col": None}
 
     class _TrackedCard:
         """记录每张行业卡片里画了几张图，用于验证行业图与个股图确实在同一卡内。"""
         def __enter__(self):
             self._start = len(figs)
+            cur["card"] += 1
+            cur["col"] = None
             return self
 
         def __exit__(self, *exc):
             card_fig_counts.append(len(figs) - self._start)
+            cur["col"] = None
             return False
 
+    class _TrackedCol:
+        def __init__(self, idx):
+            self.idx = idx
+
+        def __enter__(self):
+            cur["col"] = self.idx
+            return self
+
+        def __exit__(self, *exc):
+            cur["col"] = None
+            return False
+
+    def _columns(spec, **kw):
+        n = spec if isinstance(spec, int) else len(spec)
+        col_specs.append((cur["card"],
+                          tuple(spec) if isinstance(spec, (list, tuple)) else spec))
+        return [_TrackedCol(i) for i in range(n)]
+
+    st.columns.side_effect = _columns
     st.caption.side_effect = lambda t="", *a, **k: caps.append(str(t))
     st.subheader.side_effect = lambda t, *a, **k: caps.append("##" + str(t))
     st.info.side_effect = lambda t="", *a, **k: caps.append("INFO:" + str(t))
-    st.plotly_chart.side_effect = lambda fig, *a, **k: figs.append(fig)
+    st.plotly_chart.side_effect = lambda fig, *a, **k: (
+        figs.append(fig), fig_cols.append((cur["card"], cur["col"])))
     st.expander.side_effect = lambda label=None, **kw: (
         labels.append(str(label)), _TrackedCard())[1]
     sys.modules["streamlit"] = st
@@ -237,6 +263,31 @@ def test_render(tmp: str):
     check("行业图与该行业个股图放在同一张卡（>=4 张图/卡）",
           bool(card_fig_counts) and max(card_fig_counts) >= 4,
           f"各卡图数 {card_fig_counts}")
+
+    # ---- 左右分栏布局（行业在左、5 只个股在右）----
+    check("卡片采用左右分栏：1 个行业列 + 5 个个股列",
+          any(isinstance(s, tuple) and len(s) == 1 + rot.STOCK_CYCLE_TOP_N
+              for _, s in col_specs),
+          str(col_specs[:2]))
+    check("左列（第 0 列）行业列比个股列宽",
+          any(isinstance(s, tuple) and len(s) > 1 and s[0] > s[1]
+              for _, s in col_specs),
+          str(col_specs[:1]))
+    per_card = {}
+    for c, col in fig_cols:
+        per_card.setdefault(c, []).append(col)
+    layout_ok = bool(per_card) and all(
+        sum(1 for x in cols if x == 0) == 1
+        and all(x is not None and 1 <= x <= rot.STOCK_CYCLE_TOP_N
+                for x in cols if x != 0)
+        for cols in per_card.values()
+    )
+    check("行业迷你走势图只在左列，个股迷你走势图全在右侧列",
+          layout_ok, str({c: cols for c, cols in per_card.items()}))
+    check("右侧确实画出了个股图（非只有行业图）",
+          sum(1 for _, col in fig_cols if col is not None and col >= 1) >= 3,
+          f"右列图数 {sum(1 for _, col in fig_cols if col is not None and col >= 1)}")
+
     check("每个行业只列 >100% 的三只，60%/40% 被排除",
           all(k in text for k in ("翻倍甲", "翻倍乙", "翻倍丙"))
           and "半倍丁" not in text and "小涨戊" not in text, "")
