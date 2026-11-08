@@ -384,12 +384,12 @@ def _signal_sector_rows(state_df: pd.DataFrame) -> list:
     return rows
 
 
-def _mini_trend_chart(dates, closes, color: str, height: int = 150):
-    """极简收盘折线（隐藏坐标轴，用于多列平铺）。"""
+def _mini_trend_chart(dates, closes, color: str, height: int = 100):
+    """极简收盘折线小图（隐藏坐标轴，用于多列平铺；点击「🔍 放大」看大图）。"""
     import plotly.graph_objects as go
     fig = go.Figure(go.Scatter(
         x=dates, y=closes, mode="lines",
-        line={"color": color, "width": 1.8},
+        line={"color": color, "width": 1.6},
         hovertemplate="%{x}<br>收盘 %{y:.2f}<extra></extra>",
     ))
     fig.update_layout(
@@ -400,6 +400,66 @@ def _mini_trend_chart(dates, closes, color: str, height: int = 150):
         plot_bgcolor="rgba(0,0,0,0)", paper_bgcolor="rgba(0,0,0,0)",
     )
     return fig
+
+
+def _large_trend_chart(dates, closes, color: str, title: str, height: int = 420):
+    """放大版：完整日期/价格坐标轴 + 网格 + MA20 + hover，可拖拽缩放。"""
+    import plotly.graph_objects as go
+    x = list(dates)
+    y = [float(v) for v in closes]
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(
+        x=x, y=y, mode="lines", name="收盘",
+        line={"color": color, "width": 2.2},
+        hovertemplate="%{x}<br>收盘 %{y:.2f}<extra></extra>",
+    ))
+    if len(y) >= 20:
+        import pandas as pd
+        ma = pd.Series(y).rolling(20).mean()
+        fig.add_trace(go.Scatter(
+            x=x, y=ma, mode="lines", name="MA20",
+            line={"color": "#1E88E5", "width": 1.3, "dash": "dot"},
+            hovertemplate="%{x}<br>MA20 %{y:.2f}<extra></extra>",
+        ))
+    first, last = (y[0], y[-1]) if y else (0, 0)
+    chg = (last / first - 1.0) * 100 if first else 0.0
+    fig.update_layout(
+        height=height, title={"text": f"{title}　·　区间 {chg:+.1f}%", "font": {"size": 15}},
+        margin={"l": 48, "r": 16, "t": 44, "b": 40},
+        hovermode="x unified", showlegend=True,
+        legend={"orientation": "h", "y": 1.02, "x": 1, "xanchor": "right"},
+        xaxis={"title": "日期", "showgrid": True, "gridcolor": "rgba(0,0,0,.06)"},
+        yaxis={"title": "收盘价", "showgrid": True, "gridcolor": "rgba(0,0,0,.06)"},
+        plot_bgcolor="rgba(0,0,0,0)", paper_bgcolor="rgba(0,0,0,0)",
+        dragmode="zoom",
+    )
+    return fig
+
+
+@st.dialog("走势图放大", width="large")
+def _show_zoom_dialog(title: str, subtitle: str, small_dates, small_closes, color: str):
+    """点击小图的「🔍 放大」后弹出：同一段数据的完整大图。"""
+    st.markdown(f"**{title}**")
+    if subtitle:
+        st.caption(subtitle)
+    st.plotly_chart(
+        _large_trend_chart(small_dates, small_closes, color, title),
+        width="stretch",
+        config={"displayModeBar": True, "scrollZoom": True},
+    )
+    st.caption("可滚轮缩放、拖拽平移；双击图表恢复全览，点右上角 ✕ 关闭。")
+
+
+def _zoomable_chart(key: str, title: str, subtitle: str, dates, closes, color: str):
+    """小图 + 「🔍 放大」按钮；按钮是一次性事件，弹窗关闭后不会重复弹出。"""
+    st.plotly_chart(
+        _mini_trend_chart(dates, closes, color),
+        width="stretch", key=f"mini_{key}",
+        config={"displayModeBar": False},
+    )
+    if st.button("🔍 放大", key=f"zoom_{key}", use_container_width=True,
+                 help="点击弹出完整走势图（含日期/价格坐标、MA20、可缩放）"):
+        _show_zoom_dialog(title, subtitle, list(dates), list(closes), color)
 
 
 def _render_signal_trends(state_df: pd.DataFrame):
@@ -421,7 +481,8 @@ def _render_signal_trends(state_df: pd.DataFrame):
         f"已确认版 **{n_conf}** 个　+　🔶 仅原始版（不与确认版重合）**{n_raw}** 个　·　"
         f"买入 = ⑥弱转强/⑨底背离，持有 = ②稳健上行　·　"
         f"每张卡：上方行业近 {TREND_WINDOW_DAYS} 日收盘，下方该行业前 {STOCK_CYCLE_TOP_N} 只"
-        f"「上一轮上涨周期涨幅 > {STOCK_CYCLE_MIN_GAIN:.0%}」的个股。"
+        f"「上一轮上涨周期涨幅 > {STOCK_CYCLE_MIN_GAIN:.0%}」的个股；"
+        "均为小图，点图下「🔍 放大」查看完整坐标、MA20 与可缩放大图。"
     )
     if not sectors:
         st.info("当前两版都没有处于「买入 / 持有」状态的行业。")
@@ -474,11 +535,13 @@ def _render_signal_trends(state_df: pd.DataFrame):
             if win is None:
                 st.caption("暂无行业K线")
             else:
-                st.plotly_chart(
-                    _mini_trend_chart(win["date"], win["close"],
-                                      "#E53935" if chg >= 0 else "#43A047", height=130),
-                    width="stretch", key=f"sigtrend_{sec['code']}",
-                    config={"displayModeBar": False},
+                _zoomable_chart(
+                    key=sec["code"],
+                    title=f"{sec['name']}（{sec['code']}）· 近 {TREND_WINDOW_DAYS} 个交易日",
+                    subtitle=(f"{tag}{STATE_EMOJI.get(sec['state'], '')}{sec['state']} · "
+                              f"近{TREND_WINDOW_DAYS}日 {chg * 100:+.1f}% · 收盘折线 + MA20"),
+                    dates=win["date"], closes=win["close"],
+                    color="#E53935" if chg >= 0 else "#43A047",
                 )
 
             st.divider()
@@ -514,12 +577,17 @@ def _render_signal_trends(state_df: pd.DataFrame):
                     if len(seg) > 250:
                         seg = seg.tail(250)
                     st.caption(f"区间 {len(seg)} 个交易日")
-                    st.plotly_chart(
-                        _mini_trend_chart(seg["date"], seg["close"],
-                                          "#E53935" if float(cyc["gain"]) >= 0 else "#43A047",
-                                          height=130),
-                        width="stretch", key=f"cyc_{sec['code']}_{code}",
-                        config={"displayModeBar": False},
+                    _zoomable_chart(
+                        key=f"{sec['code']}_{code}",
+                        title=f"{names.get(code) or code}（{code}）· 上一轮上涨周期",
+                        subtitle=(
+                            f"周期涨幅 {float(cyc['gain']) * 100:+.0f}% · "
+                            f"{str(cyc['start_date'])[:10]} → {str(cyc['end_date'])[:10]} · "
+                            f"{len(seg)} 个交易日"
+                            f"{'（进行中）' if cyc.get('ongoing') else ''}"
+                        ),
+                        dates=seg["date"], closes=seg["close"],
+                        color="#E53935" if float(cyc["gain"]) >= 0 else "#43A047",
                     )
 
 

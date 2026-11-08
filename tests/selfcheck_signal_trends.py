@@ -145,6 +145,10 @@ def _stub_streamlit():
     st.session_state = {}
     st.cache_data = _dec
     st.cache_resource = _dec
+    # @st.dialog 必须是直通装饰器，否则被装饰函数会变成 MagicMock（假绿）
+    st.dialog = lambda *a, **k: (lambda f: f)
+    # 关键：MagicMock 默认真值恒 True，放大按钮会被当成「已点击」→ 全页弹窗
+    st.button.return_value = False
 
     class _Ctx:
         def __enter__(self):
@@ -377,6 +381,50 @@ def test_cycle_index(tmp: str):
     check("覆盖统计带数据截至日", bool(cov.get("latest")), str(cov))
 
 
+def test_zoom():
+    """小图默认紧凑；点「🔍 放大」才弹大图（按钮未点击时不得弹窗）。"""
+    st = _stub_streamlit()
+    figs = []
+    st.plotly_chart.side_effect = lambda fig, *a, **k: figs.append(fig)
+    sys.modules["streamlit"] = st
+
+    import importlib
+    import dashboard.views.rotation as rot
+    importlib.reload(rot)
+
+    dates = [f"2026-01-{i + 1:02d}" for i in range(40)]
+    closes = [10 + i * 0.3 for i in range(40)]
+    args = ("unit", "测试行业（881999）", "副标题", dates, closes, "#E53935")
+
+    # 未点击：只画小图
+    st.button.return_value = False
+    rot._zoomable_chart(*args)
+    check("按钮未点击时只渲染 1 张小图", len(figs) == 1, f"{len(figs)} 张")
+    small = figs[0]
+    check("小图隐藏坐标轴且高度 <=120",
+          small.layout.xaxis.visible is False and (small.layout.height or 0) <= 120,
+          f"height={small.layout.height}")
+    btn_label = str(st.button.call_args_list[0].args[0]) if st.button.call_args_list else ""
+    check("放大按钮文案为「🔍 放大」", "放大" in btn_label, btn_label)
+
+    # 点击：小图 + 弹窗大图
+    figs.clear()
+    st.button.return_value = True
+    rot._zoomable_chart(*args)
+    check("点击放大后共渲染 2 张图（小图 + 大图）", len(figs) == 2, f"{len(figs)} 张")
+    if len(figs) == 2:
+        big = figs[1]
+        check("大图带标题、坐标轴与 MA20",
+              bool(big.layout.title.text)
+              and big.layout.xaxis.visible is not False
+              and len(big.data) >= 2,
+              f"title={big.layout.title.text[:24] if big.layout.title.text else '—'}, "
+              f"traces={len(big.data)}")
+        check("大图比小图明显更高",
+              (big.layout.height or 0) >= 3 * (small.layout.height or 1),
+              f"{small.layout.height} → {big.layout.height}")
+
+
 def main():
     print("=" * 70)
     print("买入/持有行业走势 + 上一轮上涨周期翻倍个股 自检")
@@ -405,6 +453,9 @@ def main():
 
     print("\n[6] 周期索引（页面只读索引，不在请求里硬算 ZigZag）")
     test_cycle_index(tmp)
+
+    print("\n[7] 小图 + 点击放大")
+    test_zoom()
 
     print("\n" + "=" * 70)
     print(f"结果: {len(PASS)} PASS / {len(FAIL)} FAIL")
