@@ -498,6 +498,7 @@ def _render_state_badge(trend: str, badge, state: str):
 def _render_kline_chart(kline_df: pd.DataFrame, sector_name: str):
     """250日K线图（红涨绿跌 + MA5/20/60 + 成交量）"""
     import plotly.graph_objects as go  # 懒加载:plotly ~10MB,仅在使用此函数时加载
+    from plotly.subplots import make_subplots  # 同上（本函数与 render() 均为模块级独立作用域）
     if kline_df is None or kline_df.empty:
         st.warning("暂无K线数据")
         return
@@ -660,10 +661,10 @@ def _render_single_heatmap(state_df: pd.DataFrame, col: str, title: str,
 def _render_heatmap_clickable(state_df: pd.DataFrame):
     """渲染九宫格热力图及原生筛选按钮。
 
-    并排对照模式（默认）：左「已确认」右「原始」两个热力图同时显示，差异格橙色边框高亮，
+    并排对照（固定口径）：左「已确认」右「原始」两个热力图同时显示，差异格橙色边框高亮，
     一眼看出两版不同；两版共用同一筛选状态，点任一版按钮都筛选同一状态。
 
-    单版模式（全局切到只看已确认/只看原始）：只显示一版，原始版带观察版免责标注。
+    缺 raw_state 列（旧快照）时降级为单版「已确认」。
     板块详情与买卖信号始终固定用「已确认」口径（不随观察版变化）。
     """
     if state_df is None or state_df.empty:
@@ -685,17 +686,8 @@ def _render_heatmap_clickable(state_df: pd.DataFrame):
             _render_single_heatmap(state_df, "raw_state", "🔶 原始 · 未防抖", True, selected_state, diff_states)
         return
 
-    if use_raw_version() and "raw_state" in state_df.columns:
-        col, is_raw, title = "raw_state", True, "原始 · 未防抖（观察版）"
-        st.caption(
-            "观察版：零闸门、零平滑，含全部高位反抽，仅供对照，不是交易依据；"
-            "板块详情与买卖信号固定用「已确认」口径。"
-        )
-    else:
-        col, is_raw, title = "state", False, "已确认（平滑后）"
-        if get_grid_mode() == CONFIRMED:
-            st.caption("当前仅显示「已确认（平滑后）」正式口径；原始观察版见并排对照模式。")
-    _render_single_heatmap(state_df, col, title, is_raw, selected_state)
+    # 降级路径：旧快照缺 raw_state 列时仅显示已确认单版
+    _render_single_heatmap(state_df, "state", "已确认（平滑后）", False, selected_state)
 
 
 @st.cache_data(ttl=86400)
@@ -861,9 +853,6 @@ def _get_suggestion(state: str, prev_state: str) -> str:
 
 def render():
     """渲染板块轮动监控页面"""
-    import plotly.graph_objects as go  # 懒加载:plotly ~10MB,仅在使用此函数时加载
-    import plotly.graph_objects as go  # 懒加载:plotly ~10MB,只在打开本页时加载
-    from plotly.subplots import make_subplots  # 同上
     st.title("板块轮动监控")
     st.markdown("九宫格热力图、板块详情、个股下钻、趋势验证")
 

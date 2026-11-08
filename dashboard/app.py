@@ -720,9 +720,8 @@ def main():
             default="持仓管理",
         )
 
-        # 九宫格状态口径（全局唯一切换器，所有页面共用同一 session_state）
-        from dashboard.components.grid_version import render_grid_version_picker
-        render_grid_version_picker()
+        # 九宫格状态口径已固定为「并排对照」（2026-11-08 用户拍板移除切换器），
+        # grid_version.get_grid_mode()/dual_mode() 恒返回 dual，无需任何控件。
 
         # 退出登录
         logout_control()

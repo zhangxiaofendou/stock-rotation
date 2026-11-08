@@ -189,8 +189,10 @@ def main():
     check("转正式率更新为长周期 45.4%", "45.4%" in CONVERSION_HINT, "")
     check("文案声明旧 52.8% 已失效", "不再沿用旧口径的 52.8%" in CONVERSION_HINT, "")
     from dashboard.components import grid_version as gv
-    check("侧边栏观察版声明零闸门",
-          "零闸门、零平滑" in inspect.getsource(gv.render_grid_version_picker), "")
+    check("口径固定并排对照（切换器已移除）",
+          not hasattr(gv, "render_grid_version_picker")
+          and "st.radio" not in inspect.getsource(gv)
+          and gv.dual_mode() is True, "")
     # 分层仍互斥（隔离不能破坏双轨）
     confirmed, pending = split_opportunities(cross_df)
     overlap = len(set(confirmed["sector_code"]) & set(pending["sector_code"]))

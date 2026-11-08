@@ -1,7 +1,7 @@
 """九宫格双版本 + hover 板块列表 自检（防假绿）。
 
 覆盖 2026-11-06 深夜新增：
-  - dashboard/components/grid_version.py 全局口径切换
+  - dashboard/components/grid_version.py 口径固定并排对照（2026-11-08 移除切换器）
   - drill_pickers.render_state_grid_visual 双版本 / title 板块列表 / 差异角标
   - render_state_picker 筛选列与网格版本一致（一致性坑）
   - state_machine.get_state_distribution(use_raw=)
@@ -77,27 +77,27 @@ def main():
           "\n" in build_state_list_text([f"X{i}" for i in range(10)],
                                         per_line=5, line_break="\n"), "")
 
-    # ---- 2. 全局模式切换（dual 并排对照为默认） ----
-    print("\n[2] 全局模式切换")
+    # ---- 2. 口径固定并排对照（切换器已移除，session 残留被忽略） ----
+    print("\n[2] 口径固定并排对照")
     o_gv_st = gv.st
     gv.st = MagicMock()
     gv.st.session_state = {}
     try:
-        check("默认并排对照(dual)", gv.get_grid_mode() == gv.MODE_DUAL, "")
-        check("dual_mode() 默认 True", gv.dual_mode() is True, "")
+        check("恒为并排对照(dual)", gv.get_grid_mode() == gv.MODE_DUAL, "")
+        check("dual_mode() 恒 True", gv.dual_mode() is True, "")
+        check("use_raw_version() 恒 False", gv.use_raw_version() is False, "")
         df = make_states()
         check("state_columns 返回两版列", gv.state_columns(df) == ("state", "raw_state"), "")
         check("缺 raw_state 时 other 回退主列",
               gv.state_columns(df.drop(columns=["raw_state"])) == ("state", "state"), "")
+        # 历史残留的 session 值必须被忽略（切换器已删除）
         gv.st.session_state[gv.KEY] = gv.RAW
-        check("切到原始模式生效", gv.use_raw_version() is True, "")
-        check("原始模式选 raw_state 列", gv.state_column(df) == "raw_state", "")
-        gv.st.session_state[gv.KEY] = gv.CONFIRMED
-        check("已确认模式选 state 列", gv.state_column(df) == "state", "")
-        check("缺 raw_state 时优雅降级",
-              gv.state_column(df.drop(columns=["raw_state"])) == "state", "")
+        check("session 残留 RAW 被忽略", gv.get_grid_mode() == gv.MODE_DUAL, "")
+        check("残留 RAW 不影响主列", gv.state_column(df) == "state", "")
+        check("残留 RAW 不影响 use_raw", gv.use_raw_version() is False, "")
         gv.st.session_state[gv.KEY] = "invalid"
-        check("非法值回退并排对照", gv.get_grid_mode() == gv.MODE_DUAL, "")
+        check("session 非法值同样被忽略", gv.get_grid_mode() == gv.MODE_DUAL, "")
+        check("切换器已移除", not hasattr(gv, "render_grid_version_picker"), "")
     finally:
         gv.st = o_gv_st
 
@@ -178,9 +178,8 @@ def main():
     check("get_state_distribution 支持 use_raw 参数",
           "use_raw" in inspect.signature(StateMachine.get_state_distribution).parameters, "")
 
-    # ---- 5. 筛选联动一致性（最易漏的坑） ----
+    # ---- 5. 筛选联动一致性（口径固定后恒用已确认列） ----
     print("\n[5] 筛选联动一致性")
-    from dashboard.components.grid_version import KEY, RAW, CONFIRMED
     metrics = []
     o_gv_st, o_dp_st = gv.st, dp.st
     gv.st = MagicMock(); gv.st.session_state = {}
@@ -192,14 +191,12 @@ def main():
     dp.st.markdown.side_effect = lambda *a, **kw: None
     dp.st.caption.side_effect = lambda *a, **kw: None
     try:
-        for ver, col in [(CONFIRMED, "state"), (RAW, "raw_state")]:
-            gv.st.session_state[KEY] = ver
-            metrics.clear()
-            _, matched = dp.render_state_picker(states, key=f"t_{ver}")
-            expect = int((states[col] == "⑨底背离").sum())
-            check(f"{ver} 版筛选结果与网格列一致",
-                  len(matched) == expect and str(expect) in " ".join(metrics),
-                  f"筛出 {len(matched)} / 期望 {expect}")
+        metrics.clear()
+        _, matched = dp.render_state_picker(states, key="t_fixed")
+        expect = int((states["state"] == "⑨底背离").sum())
+        check("筛选结果恒与已确认网格列一致",
+              len(matched) == expect and str(expect) in " ".join(metrics),
+              f"筛出 {len(matched)} / 期望 {expect}")
     finally:
         gv.st, dp.st = o_gv_st, o_dp_st
 
@@ -298,7 +295,7 @@ def main():
     check("板块详情/买卖信号仍固定正式口径",
           "info['state']" in rsrc or 'info["state"]' in rsrc, "")
 
-    def render_heatmap(ver, frame):
+    def render_heatmap(frame):
         md2, cap2 = [], []
         o_st, o_gv_st = rot.st, gv.st
         rot.st = MagicMock()
@@ -309,7 +306,7 @@ def main():
         rot.st.markdown.side_effect = lambda x, *a, **kw: md2.append(str(x))
         rot.st.caption.side_effect = lambda x, *a, **kw: cap2.append(str(x))
         gv.st = MagicMock()
-        gv.st.session_state = {gv.KEY: ver}
+        gv.st.session_state = {}
         try:
             rot._render_heatmap_clickable(frame)
             ok = True
@@ -320,26 +317,47 @@ def main():
             rot.st, gv.st = o_st, o_gv_st
         return ok, "\n".join(md2), "\n".join(cap2)
 
-    ok_a, html_a2, cap_a = render_heatmap(gv.CONFIRMED, states)
-    ok_b, html_b2, cap_b = render_heatmap(gv.RAW, states)
-    check("轮动页单版渲染均不抛异常", ok_a and ok_b, "")
-    check("轮动页格子带 title hover", "title=" in html_a2, "")
-    check("轮动页 hover 含真实板块名",
-          "半导体" in html_a2 or "光伏设备" in html_a2, "")
-    check("轮动页两版 HTML 不同", html_a2 != html_b2, "")
-    check("轮动页已确认版标注口径", "已确认" in cap_a, "")
-    check("轮动页原始版标注免责", "观察版" in cap_b and "不是交易依据" in cap_b, "")
-    check("轮动页原始版虚线边框生效", "2px dashed" in html_b2, "")
-
-    # 并排对照（dual 默认）渲染：两图 + 橙色差异边框
-    ok_d, html_d, cap_d = render_heatmap(gv.MODE_DUAL, states)
+    # 口径固定 dual：恒渲染并排两图 + 橙色差异边框
+    ok_d, html_d, cap_d = render_heatmap(states)
     check("轮动页并排对照渲染不抛异常", ok_d, "")
     check("轮动页并排触发两图（已确认+原始）",
           "已确认（平滑后）" in html_d and "原始 · 未防抖" in html_d, "")
     check("轮动页并排差异高亮边框", "3px solid #E65100" in html_d, "")
+    check("轮动页格子带 title hover", "title=" in html_d, "")
+    check("轮动页 hover 含真实板块名",
+          "半导体" in html_d or "光伏设备" in html_d, "")
 
-    ok_c, _, _ = render_heatmap(gv.RAW, states.drop(columns=["raw_state"]))
+    # 单版渲染函数直接审（并排内部两列各调用一次）
+    def render_single(col, title_prefix, frame, is_raw):
+        md2 = []
+        o_st = rot.st
+        rot.st = MagicMock()
+        rot.st.session_state = {}
+        rot.st.columns.side_effect = lambda n, **kw: [
+            MagicMock() for _ in range(n if isinstance(n, int) else len(n))]
+        rot.st.button.return_value = False
+        rot.st.markdown.side_effect = lambda x, *a, **kw: md2.append(str(x))
+        try:
+            rot._render_single_heatmap(frame, col, title_prefix, is_raw)
+            ok = True
+        except Exception as e:  # noqa: BLE001
+            ok = False
+            print(f"       渲染异常: {type(e).__name__}: {e}")
+        finally:
+            rot.st = o_st
+        return ok, "\n".join(md2)
+
+    ok_a, html_a2 = render_single("state", "✅ 已确认", states, False)
+    ok_b, html_b2 = render_single("raw_state", "🔶 原始", states, True)
+    check("轮动页单版渲染均不抛异常", ok_a and ok_b, "")
+    check("轮动页单版格子带 title hover", "title=" in html_a2, "")
+    check("轮动页两版 HTML 不同", html_a2 != html_b2, "")
+    check("轮动页原始版虚线边框生效", "2px dashed" in html_b2, "")
+
+    # 旧快照降级：无 raw_state 列也不崩（other 回退 main，渲染单版）
+    ok_c, html_c, _cap_c = render_heatmap(states.drop(columns=["raw_state"]))
     check("轮动页旧快照（无 raw_state）不崩", ok_c, "")
+    check("轮动页旧快照降级为单版", "原始 · 未防抖" not in html_c, "")
 
     # ---- 汇总 ----
     print("\n" + "=" * 68)
