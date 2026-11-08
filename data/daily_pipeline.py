@@ -682,6 +682,18 @@ def main():
             steps.append(f"双源校验: {ds.get('status')}")
         except Exception as e:
             steps.append(f"双源校验: 跳过({e})")
+
+        # 10. 个股日线（「上一轮上涨周期」榜单用）：限时增量抓取，绝不拖垮主管线
+        try:
+            from data.build_stock_hist import enrich_for_signal_sectors
+            st_stats = enrich_for_signal_sectors()
+            steps.append(
+                f"个股日线: +{st_stats.get('ok', 0)}"
+                f"/跳过{st_stats.get('skipped', 0)}"
+                f"/失败{st_stats.get('failed', 0)}"
+            )
+        except Exception as e:  # noqa: BLE001
+            steps.append(f"个股日线: 跳过({e})")
     except Exception as e:
         run_status = "failed"
         run_error = str(e)

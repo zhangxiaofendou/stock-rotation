@@ -29,6 +29,8 @@ from model.confirmation import arbitrate_sector
 from dashboard.components.data_source_badge import render_src_badge
 from dashboard.components.grid_version import state_column, version_label, dual_mode
 from model.opportunity import build_state_list_text
+from model.swing_cycle import find_last_up_cycle
+from data.build_stock_hist import load_stock_names
 
 # 状态颜色映射
 STATE_BG_COLORS = {
@@ -611,6 +613,203 @@ def _render_heatmap_clickable(state_df: pd.DataFrame):
 
 
 
+# ================================================================
+# 买入/持有信号行业走势 + 上一轮上涨周期翻倍个股前 5（2026-11-08 新增）
+# ================================================================
+BUY_SIGNAL_STATES = ("⑥弱转强", "⑨底背离")
+HOLD_SIGNAL_STATES = ("②稳健上行",)
+SIGNAL_CHART_STATES = HOLD_SIGNAL_STATES + BUY_SIGNAL_STATES   # 持有在前，买入在后
+SIGNAL_CHART_MAX_SECTORS = 24      # 平铺上限，超出用说明提示
+STOCK_CYCLE_MIN_GAIN = 1.0         # 「涨幅超过 100%」= 区间涨幅 >= 100%
+STOCK_CYCLE_TOP_N = 5
+TREND_WINDOW_DAYS = 60             # 小图窗口（近 60 个交易日收盘）
+
+
+@st.cache_data(ttl=1800)
+def _load_stock_close_series(code: str):
+    """读个股日线（本地 parquet 缓存），返回 DataFrame(date, close) 或 None。"""
+    try:
+        ps, _ = get_stores()
+        df = ps.load_stock_hist(str(code))
+        if df is None or df.empty or "close" not in df.columns:
+            return None
+        d = df.copy()
+        d["date"] = d["date"].astype(str).str[:10]
+        d = d.sort_values("date")[["date", "close"]].dropna()
+        return d if not d.empty else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+@st.cache_data(ttl=1800)
+def _scan_cycle_gainers(min_gain: float = STOCK_CYCLE_MIN_GAIN,
+                        top_n: int = STOCK_CYCLE_TOP_N):
+    """扫描个股日线缓存，按「上一轮上涨周期」涨幅排序。
+
+    返回 ``(top_rows, coverage)``：
+      - top_rows: [{"code","gain","start_date","end_date","ongoing",...}]，涨幅降序前 N
+      - coverage: {"files","with_cycle","latest"}，供页面显示数据覆盖情况
+    """
+    dir_path = os.path.join(str(PARQUET_DIR), "stock_hist")
+    files = []
+    if os.path.isdir(dir_path):
+        files = [os.path.join(dir_path, f) for f in os.listdir(dir_path)
+                 if f.endswith(".parquet")]
+
+    rows, latest, with_cycle = [], "", 0
+    for f in files:
+        try:
+            df = pd.read_parquet(f, columns=["date", "close"])
+        except Exception:  # noqa: BLE001
+            continue
+        if df is None or df.empty or "close" not in df.columns:
+            continue
+        df = df.dropna(subset=["close"])
+        if df.empty:
+            continue
+        latest = max(latest, str(df["date"].max())[:10])
+        cyc = find_last_up_cycle(df["date"].tolist(), df["close"].tolist())
+        if not cyc:
+            continue
+        with_cycle += 1
+        if float(cyc["gain"]) >= float(min_gain):
+            code = os.path.basename(f).split(".")[0]
+            rows.append({"code": code, **cyc})
+
+    rows.sort(key=lambda r: float(r.get("gain") or 0), reverse=True)
+    coverage = {"files": len(files), "with_cycle": with_cycle, "latest": latest}
+    return rows[:max(1, int(top_n))], coverage
+
+
+def _mini_trend_chart(dates, closes, color: str, height: int = 150):
+    """极简收盘折线（隐藏坐标轴，用于多列平铺）。"""
+    import plotly.graph_objects as go
+    fig = go.Figure(go.Scatter(
+        x=dates, y=closes, mode="lines",
+        line={"color": color, "width": 1.8},
+        hovertemplate="%{x}<br>收盘 %{y:.2f}<extra></extra>",
+    ))
+    fig.update_layout(
+        height=height, margin={"l": 2, "r": 2, "t": 2, "b": 2},
+        showlegend=False,
+        xaxis={"visible": False, "fixedrange": True},
+        yaxis={"visible": False, "fixedrange": True},
+        plot_bgcolor="rgba(0,0,0,0)", paper_bgcolor="rgba(0,0,0,0)",
+    )
+    return fig
+
+
+def _render_signal_trends(state_df: pd.DataFrame):
+    """买入/持有信号行业走势（近 60 日）+ 上一轮上涨周期涨幅 >100% 的前 5 只个股。"""
+    if state_df is None or state_df.empty:
+        return
+
+    _state_col = state_column(state_df)
+    st.divider()
+
+    # ---------------- A. 买入 / 持有信号行业 ----------------
+    sig = state_df[state_df[_state_col].isin(SIGNAL_CHART_STATES)].copy()
+    st.subheader("📈 买入 / 持有信号行业走势")
+    render_src_badge("ths", "derived", base=["ths_kline"])
+    _n_buy = int(sig[_state_col].isin(BUY_SIGNAL_STATES).sum()) if not sig.empty else 0
+    _n_hold = int(sig[_state_col].isin(HOLD_SIGNAL_STATES).sum()) if not sig.empty else 0
+    st.caption(
+        f"买入 = ⑥弱转强 / ⑨底背离（{_n_buy} 个）　·　持有 = ②稳健上行（{_n_hold} 个）　·　"
+        f"每图近 {TREND_WINDOW_DAYS} 个交易日收盘，红涨绿跌，均按「已确认」口径。"
+    )
+
+    if sig.empty:
+        st.info("当前没有处于「买入 / 持有」状态的行业。")
+    else:
+        sig["_ord"] = sig[_state_col].map(
+            {s: i for i, s in enumerate(SIGNAL_CHART_STATES)}).fillna(99)
+        sig = sig.sort_values(["_ord", "sector_code"])
+        shown = sig.head(SIGNAL_CHART_MAX_SECTORS)
+        if len(sig) > len(shown):
+            st.caption(f"（共 {len(sig)} 个，先展示前 {len(shown)} 个，其余请在九宫格中筛选查看）")
+
+        for start in range(0, len(shown), 4):
+            cols = st.columns(4)
+            for col, (_, row) in zip(cols, shown.iloc[start:start + 4].iterrows()):
+                code = str(row["sector_code"])
+                name = str(row.get("sector_name") or code)
+                state = str(row[_state_col])
+                with col:
+                    kline = load_sector_kline(code)
+                    if kline is None or kline.empty or "close" not in kline.columns:
+                        st.caption(f"**{name}** · {state}")
+                        st.caption("暂无K线")
+                        continue
+                    win = kline.tail(TREND_WINDOW_DAYS)
+                    chg = (float(win["close"].iloc[-1]) / float(win["close"].iloc[0]) - 1.0
+                           if float(win["close"].iloc[0]) else 0.0)
+                    color = "#E53935" if chg >= 0 else "#43A047"
+                    st.caption(f"**{name}** · {STATE_EMOJI.get(state, '')}{state} · "
+                               f"近{TREND_WINDOW_DAYS}日 **{chg * 100:+.1f}%**")
+                    st.plotly_chart(
+                        _mini_trend_chart(win["date"], win["close"], color),
+                        width="stretch",
+                        key=f"sigtrend_{code}",
+                        config={"displayModeBar": False},
+                    )
+
+    # ---------------- B. 上一轮上涨周期涨幅 >100% 的前 5 只个股 ----------------
+    st.divider()
+    st.subheader(f"🚀 上一轮上涨周期涨幅 > {STOCK_CYCLE_MIN_GAIN:.0%} 的前 {STOCK_CYCLE_TOP_N} 只")
+    st.caption(
+        "「上一轮上涨周期」= 该股自己最近一段「低点 → 高点」的上涨波段（ZigZag，20% 阈值过滤震荡），"
+        "不是固定窗口涨幅；仍在上涨中的波段标「进行中」。"
+    )
+
+    gainers, cover = _scan_cycle_gainers()
+    names = load_stock_names()
+
+    if not cover.get("files"):
+        st.info(
+            "个股日线数据尚未就绪（本地缓存为空）。\n\n"
+            "请点侧栏「🔄 手动刷新全部数据」——管线末尾会增量抓取「买入/持有」信号行业的成分股日线"
+            "（首次约 1–3 分钟，之后增量补齐），完成后再回到本页即可看到榜单。"
+        )
+        return
+
+    st.caption(
+        f"个股日线缓存：**{cover['files']}** 只 · 其中可判读周期 **{cover['with_cycle']}** 只 · "
+        f"数据截至 **{cover['latest'] or '—'}**"
+    )
+
+    if not gainers:
+        st.info(
+            f"已缓存的个股中，暂时没有「上一轮上涨周期涨幅 ≥ {STOCK_CYCLE_MIN_GAIN:.0%}」的标的。"
+            f"随着管线继续补齐更多个股（当前 {cover['files']} 只），榜单会自动更新。"
+        )
+        return
+
+    for start in range(0, len(gainers), 5):
+        cols = st.columns(5)
+        for col, g in zip(cols, gainers[start:start + 5]):
+            code = str(g["code"])
+            name = names.get(code) or code
+            with col:
+                df = _load_stock_close_series(code)
+                st.caption(f"**{name}**（{code}）")
+                st.caption(f"周期涨幅 **{float(g['gain']) * 100:+.0f}%**"
+                           f"{'（进行中）' if g.get('ongoing') else ''}")
+                st.caption(f"{str(g['start_date'])[:10]} → {str(g['end_date'])[:10]}")
+                if df is None or df.empty:
+                    st.caption("暂无日线")
+                    continue
+                win = df.tail(TREND_WINDOW_DAYS)
+                chg = (float(win["close"].iloc[-1]) / float(win["close"].iloc[0]) - 1.0
+                       if float(win["close"].iloc[0]) else 0.0)
+                st.plotly_chart(
+                    _mini_trend_chart(win["date"], win["close"],
+                                      "#E53935" if chg >= 0 else "#43A047"),
+                    width="stretch",
+                    key=f"cyc_{code}",
+                    config={"displayModeBar": False},
+                )
+
+
 def render():
     """渲染板块轮动监控页面"""
     st.title("板块轮动监控")
@@ -672,6 +871,9 @@ def render():
 
         # 2026-11-08 用户要求：本页签下方的行业下拉、板块详情、个股下钻全部删除。
         # 相关渲染函数已一并移除；如需恢复请从 git 历史（commit 6ce6909 之前）取回。
+
+        # 新增（2026-11-08）：买入/持有信号行业走势 + 上一轮上涨周期翻倍个股前 5
+        _render_signal_trends(state_df)
 
     # ================================================================
     # 受控 Tab 分发
