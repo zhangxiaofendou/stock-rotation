@@ -306,13 +306,18 @@ def render_diagnostics_panel(in_sidebar: bool = False) -> None:
     # 本地 → 云库 账本合并（2026-11-15）：Secrets 丢失导致系统降级本地存储期间，
     # 用户在本地账本上的新增流水需要在 DATABASE_URL 恢复后合并回云库。
     # 幂等差集插入（只增不删），重复点不会插重；云库未启用时隐藏。
+    # 失败必须可见（原先 except: pass 会让入口静默消失，用户无从判断）。
     if in_sidebar:
         try:
             from data.storage.pg_store import is_enabled as _pg_enabled
             if _pg_enabled():
                 _render_ledger_sync_block()
-        except Exception:
-            pass
+        except Exception as e:  # noqa: BLE001
+            logger.warning("本地账本合并入口渲染失败: %s", e)
+            try:
+                st.caption(f"⚠️ 本地账本合并入口不可用：{e}")
+            except Exception:
+                pass
 
 
 def _render_ledger_sync_block() -> None:

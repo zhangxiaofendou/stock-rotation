@@ -1126,6 +1126,53 @@ def _render_sector_fill_report(service: PortfolioHoldings):
                "可在「修改标的元数据」手动补一个 881xxx 板块代码。")
 
 
+def _render_ledger_sync_entry(user_id: str) -> None:
+    """持仓页顶部的「本地账本合并到云库」入口。
+
+    场景：云库配置（Secrets）丢失期间系统降级本地存储，本地账本新增的流水需要在
+    云库恢复后合并回去（幂等差集，只增不删）。放在持仓页顶部是因为这里就是用户
+    看持仓的地方，入口最显眼；侧栏自检面板里另有一份。
+    云库未启用时整块隐藏（本地模式下没有合并对象）。
+    """
+    try:
+        from data.storage.pg_store import is_enabled
+        if not is_enabled():
+            return
+    except Exception:
+        return
+    with st.expander("🔁 本地账本合并到云库（配置丢失期间的本地新增流水）"):
+        st.caption(
+            "把本地存储模式下新增的持仓流水合并进云库：逐笔比对，只补云库缺失的，"
+            "不覆盖不删除；重复点击不会插重。云库数据才是跨设备/重部署的权威副本。"
+        )
+        c1, c2 = st.columns(2)
+        with c1:
+            do_dry = st.button("先查差异", key="ledger_sync_dry_main")
+        with c2:
+            do_sync = st.button("执行合并", key="ledger_sync_run_main")
+        if not (do_dry or do_sync):
+            return
+        with st.spinner("正在比对两侧账本…"):
+            try:
+                from portfolio.ledger_sync import sync_local_ledger_to_pg
+                r = sync_local_ledger_to_pg(user_id, dry_run=bool(do_dry and not do_sync))
+            except Exception as e:  # noqa: BLE001
+                st.error(f"同步执行失败：{e}")
+                return
+        if r.get("ok"):
+            verb = "将插入" if (do_dry and not do_sync) else "已插入"
+            st.success(
+                f"{verb} {r.get('inserted', 0)} 笔 ｜ 本地 {r.get('local', 0)} 笔 ｜ "
+                f"云库原有 {r.get('cloud', 0)} 笔 ｜ 跳过重复 {r.get('skipped', 0)} 笔"
+            )
+            if (do_dry and not do_sync) and r.get("inserted", 0) > 0:
+                st.info("差异确认无误后，点「执行合并」写入云库。")
+        else:
+            st.error(f"同步未完全成功（{r.get('errors', 0)} 笔失败），详情见下方")
+        for d in (r.get("detail") or [])[:10]:
+            st.caption("· " + str(d))
+
+
 def render():
     """持仓管理主入口。"""
     import plotly.graph_objects as go  # 懒加载:plotly ~10MB,只在打开本页时加载
@@ -1139,6 +1186,7 @@ def render():
         return
     service = get_holdings_service(user_id=user_id)
     st.info(f"👤 当前账户：**{user_id}**（仅显示你自己的持仓）")
+    _render_ledger_sync_entry(user_id)
     _frag_holdings(service)
     st.markdown("---")
     _render_record_form(service)
