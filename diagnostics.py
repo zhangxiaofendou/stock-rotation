@@ -359,8 +359,22 @@ def check_database_url(report: Report) -> Optional[str]:
                 else:
                     report.add(cat, "主机 DNS 解析", PASS, f"{host} → {'/'.join(sorted(fams))}")
             except Exception as e:
-                report.add(cat, "主机 DNS 解析", FAIL, f"{host} 解析失败：{e}",
-                           "主机名拼错，或密码里的特殊字符把主机名截断了（见上一项）。")
+                # DNS 解析可能**瞬时**抖动（Errno -3 Temporary failure）：容器出口的
+                # DNS 对某些域名偶发失败，而 psycopg 自带重试的真实连接往往能成功。
+                # 因此这里不直接判 FAIL——用真实连接裁决，避免把瞬时抖动报成阻断问题
+                # （2026-11-15 曾因此让人误以为配置错误，实际云库读写全部正常）。
+                try:
+                    from data.storage import pg_store as _pg
+                    ok_pg, msg_pg = _pg.healthcheck()
+                except Exception as e2:  # noqa: BLE001
+                    ok_pg, msg_pg = False, str(e2)
+                if ok_pg:
+                    report.add(cat, "主机 DNS 解析", PASS,
+                               f"{host} 解析瞬时失败（{e}），但实际连接成功 —— DNS 抖动，非配置错误")
+                else:
+                    report.add(cat, "主机 DNS 解析", FAIL,
+                               f"{host} 解析失败：{e}；实际连接也不通（{msg_pg}）",
+                               "主机名拼错，或密码里的特殊字符把主机名截断了（见上一项）。")
     return raw
 
 
