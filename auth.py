@@ -304,17 +304,34 @@ def render_diagnostics_panel(in_sidebar: bool = False) -> None:
         st.code(text, language="text")
 
 
+@st.cache_data(ttl=300, show_spinner=False)
+def _cloud_banner_cached() -> Tuple[bool, str, Optional[dict]]:
+    """登录页云库状态横幅（5 分钟缓存）。
+
+    背景（2026-11-15 用户反馈「每次登录都慢」）：healthcheck + count_cloud_rows
+    每次渲染登录页都新建 2 次海外 DB 连接（每次 TLS 握手 1-3 秒），打开登录页
+    就白等好几秒。横幅是纯展示信息，5 分钟内允许略旧；注册/登录/持仓读写
+    均不走此缓存，不受影响。返回 (ok, msg, counts|None)，None=计数查询失败。
+    """
+    ok, msg = pg_store.healthcheck()
+    if not ok:
+        return ok, msg, None
+    try:
+        return True, msg, pg_store.count_cloud_rows()
+    except Exception:
+        return True, msg, None
+
+
 def _render_auth() -> None:
     st.title("🔐 登录 / 注册")
     st.caption("不同使用者使用独立账号，持仓互不干扰。密码本地哈希存储，不落明文。")
     st.caption(f"🔖 部署版本：{deploy_tag()}")
 
-    # 存储后端状态：让「数据会不会丢」一眼可见
+    # 存储后端状态：让「数据会不会丢」一眼可见（5 分钟缓存，见 _cloud_banner_cached）
     if _use_pg():
-        ok, msg = pg_store.healthcheck()
+        ok, msg, c = _cloud_banner_cached()
         if ok:
-            try:
-                c = pg_store.count_cloud_rows()
+            if c is not None:
                 st.success(
                     "💾 账号与持仓已接入云数据库，重新部署不会丢失。\n"
                     f"云端现有：账号 {c['users']} 个｜持仓 {c['positions']} 条｜流水 {c['transactions']} 笔",
@@ -331,9 +348,9 @@ def _render_auth() -> None:
                         "⚠️ 云库完全为空，从未写入过任何账号或持仓——数据从未进入云库，已丢失。",
                         icon="⚠️",
                     )
-            except Exception as e:
+            else:
                 st.success("💾 账号与持仓已接入云数据库，重新部署不会丢失。", icon="✅")
-                st.caption(f"（读取云库数据量失败：{e}）")
+                st.caption("（读取云库数据量失败）")
         else:
             st.error(f"💾 云数据库连接异常，账号无法保存：{msg}")
     else:

@@ -816,11 +816,15 @@ def main():
     # 墙钟超时双保险：每个文件下载走 parquet_mirror 表的 SELECT(data) 查询，
     # 即便个别查询被 Supabase pooler 卡住（statement_timeout 已兜底 20s），
     # 整个恢复流程最多 30s 即放弃并继续渲染（本地缺的文件交给后台自动刷新补齐）。
-    try:
-        from data.storage.parquet_mirror import restore_parquet_from_mirror
-        _with_timeout(restore_parquet_from_mirror, seconds=30, default=None)
-    except Exception:
-        logger.warning("启动恢复 parquet 镜像失败（走原自动刷新逻辑）", exc_info=True)
+    # 每会话只跑一次（2026-11-15 优化）：原先每次 rerun 都连一次云库列快照名，
+    # 本地文件齐全时纯属白打一次海外 DB 连接，登录后头几次交互会明显变慢。
+    if not st.session_state.get("_mirror_restore_done"):
+        st.session_state["_mirror_restore_done"] = True
+        try:
+            from data.storage.parquet_mirror import restore_parquet_from_mirror
+            _with_timeout(restore_parquet_from_mirror, seconds=30, default=None)
+        except Exception:
+            logger.warning("启动恢复 parquet 镜像失败（走原自动刷新逻辑）", exc_info=True)
 
     # 个股日线/周期索引种子包：随仓库发布，云端启动即从 zip 释放，
     # 不依赖云端联网或后台 daemon 线程（那两条路在重建时都不可靠）。
