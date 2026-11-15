@@ -1,0 +1,7 @@
+# 个股日线种子包必须作为普通 blob 随仓库发布。
+# 部署仓历史上沿用了 HF Spaces 模板的 LFS 规则表，其中 `*.zip filter=lfs`
+# 会把 data/seed/stock_data.zip 变成 133 字节指针；ModelScope 创空间 checkout
+# 时若不拉取 LFS 对象，页面就拿不到 16MB 真包（个股榜单会退回后台抓取）。
+# 这里显式取消 zip 的 LFS 过滤，保证云端 clone 拿到的是真实数据。
+*.zip -filter -diff -merge -text
+data/seed/stock_data.zip -filter -diff -merge -text
