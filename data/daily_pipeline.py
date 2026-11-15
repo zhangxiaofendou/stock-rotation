@@ -721,6 +721,21 @@ def main():
                 steps.append(f"分布快照: 跳过({bs.get('error')})")
         except Exception as e:  # noqa: BLE001
             steps.append(f"分布快照: 跳过({e})")
+
+        # 12. 朝闻天下文字摘要抓取（「新闻对账」页签用）：抓最近几期整期摘要
+        # 落盘持久卷，页面只读文件、渲染零外网依赖；抓取失败时页面自动回退
+        # 提示手动粘贴兜底。与第 11 步同理：失败仅记日志，不影响主管线。
+        try:
+            from data.fetch_zwtx_titles import refresh_live_titles
+            zt = refresh_live_titles()
+            if zt.get("ok"):
+                steps.append(
+                    f"朝闻摘要: ok({zt.get('episodes')}期/{zt.get('dates')}天/至{zt.get('latest_date')})"
+                )
+            else:
+                steps.append(f"朝闻摘要: 跳过({zt.get('error')})")
+        except Exception as e:  # noqa: BLE001
+            steps.append(f"朝闻摘要: 跳过({e})")
     except Exception as e:
         run_status = "failed"
         run_error = str(e)

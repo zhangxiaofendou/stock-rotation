@@ -25,6 +25,7 @@ from signal_tracker.performance import (
 from dashboard.components.data_source_badge import render_src_badge
 from dashboard.components import breadth_snapshot as snap
 from dashboard.components import breadth_charts as charts
+from dashboard.components import news_mapping as nmap
 
 
 @st.cache_data(ttl=3600)
@@ -205,6 +206,89 @@ def _render_alerts(perf: pd.DataFrame):
     )
 
 
+def _render_recon_result(r: dict):
+    """对账结果统一渲染（live 抓取与手动粘贴共用）。"""
+    if not r.get("matched") and not r.get("companies"):
+        st.info("这段文本没有命中映射表里的行业词。映射表覆盖 150+ 新闻高频词，"
+                "未命中不代表没有行业含义——可以换用更具体的行业词再试。")
+        return
+    if r.get("matched"):
+        import pandas as pd
+        rows = []
+        for m in r["matched"]:
+            rows.append({
+                "板块": "%s（%s）" % (m["sector_name"], m["sector_code"] or "?"),
+                "命中词": "、".join(m["words"]),
+                "确认版状态": m["state"] or "—",
+                "机会版状态": m["raw_state"] or "—",
+                "趋势": m["trend"] or "—",
+                "状态日期": r.get("states_date") or "—",
+            })
+        df = pd.DataFrame(rows)
+        st.markdown("**命中板块与当前九宫格状态**（确认版=闸门+平滑，机会版=纯原始判定）")
+        st.dataframe(df, width="stretch", hide_index=True)
+        if not r.get("states_ok"):
+            st.caption("九宫格状态暂不可用（板块指标数据未就绪），仅展示新闻词与板块的关联。")
+        st.caption(
+            "读法：新闻吹风的行业若处于⑨底背离/⑥弱转强，属于「低位被提及」；"
+            "处于④强转弱等高位则属于「已涨后被人尽皆知」。这只是阶段描述，不含涨跌预测。"
+        )
+    if r.get("companies"):
+        import pandas as pd
+        rows = [{"代码": c["code"], "名称": c["name"], "所属板块": c["industry"] or "—"}
+                for c in r["companies"]]
+        st.markdown("**文本直接点名的公司**（子串匹配全市场股票简称，未受板块成分限制）")
+        st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
+        st.caption("点名公司按股票简称匹配（≥3 字），可能存在同名误命中；行业为东财分类经 881 桥接，"
+                   "未桥接成功的显示东财原名并带「≈」。")
+
+
+def _render_news_recon():
+    """新闻对账 · 朝闻天下 → 板块 → 九宫格状态（纯描述性）。"""
+    st.subheader("新闻对账 · 朝闻天下")
+    render_src_badge("derived", base=["ths_kline"])
+    st.caption(
+        "把《朝闻天下》文字摘要（每日管线收盘后自动抓取）里的行业词映射到 881 板块，"
+        "标注各板块当前九宫格状态：确认版+机会版并排、昨日与今日口径一致，"
+        "不打分、不排序、不给买卖符号。"
+    )
+    st.info(
+        "**纯描述性对账，不构成投资建议。**「低位被提及」不预示上涨，「高位被提及」"
+        "也不预示下跌——历史验证表明新闻广度类信号无稳定预测力，本页只帮你把"
+        "「叙事热点」放到「数据阶段」里对照着看。"
+    )
+
+    src = nmap.titles_source()
+    if src == "live":
+        titles = nmap.load_latest_titles()
+        m = titles.get("_meta") or {}
+        dates = [d.get("date") for d in titles.get("dates") or [] if d.get("date")]
+        latest = max(dates) if dates else "—"
+        st.caption(
+            "数据来源：央视网《朝闻天下》文字摘要 · 每日管线自动抓取 · "
+            f"覆盖 {len(dates)} 天（最新 {latest}）· 抓取时间 {m.get('generated_at', '—')}（非实时）"
+        )
+        r = nmap.build_recon()
+        _render_recon_result(r)
+    else:
+        st.info(
+            "尚未抓取到朝闻天下摘要。每日管线会在收盘后自动抓取并落盘；"
+            "如需立即查看，可在下方粘贴任意新闻文本手动对账。"
+        )
+
+    with st.expander("✍️ 手动粘贴文本对账（兜底 / 即时查询）"):
+        txt = st.text_area(
+            "粘贴新闻文字稿或任意文本，每行一条新闻效果更好",
+            key="news_recon_paste", height=120,
+        )
+        if st.button("对账这段文本", key="news_recon_run"):
+            if txt and txt.strip():
+                r = nmap.build_recon(text=txt)
+                _render_recon_result(r)
+            else:
+                st.warning("文本为空，先粘贴一些内容。")
+
+
 def _render_breadth_header():
     """描述性页签的统一口径说明（必须标注快照日、覆盖缺口、免责声明）。"""
     m = snap.meta()
@@ -250,7 +334,7 @@ def _render_breadth_heatmap():
             format_func=lambda c: f"{snap.sector_name(c)}（{c}）",
         )
     with c2:
-        window = st.selectbox("窗口", [40, 60, 120, 250], index=1,
+        window = st.selectbox("窗口", [7, 40, 60, 120, 250], index=0,
                               format_func=lambda x: f"近 {x} 日", key="breadth_heat_window")
     fig = charts.heatmap(code, window)
     if fig is None:
@@ -279,7 +363,7 @@ def _render_breadth_trajectory():
             format_func=lambda c: f"{snap.sector_name(c)}（{c}）",
         )
     with c2:
-        window = st.selectbox("窗口", [60, 120, 250], index=1,
+        window = st.selectbox("窗口", [7, 60, 120, 250], index=0,
                               format_func=lambda x: f"近 {x} 日", key="breadth_traj_window")
     fig = charts.trajectory(code, window)
     if fig:
@@ -370,10 +454,14 @@ def render():
     )
 
     from dashboard.components.nav_state import persistent_tabs
-    tabs = ["分布热力", "形态轨迹", "形态迁移",
+    tabs = ["新闻对账", "分布热力", "形态轨迹", "形态迁移",
             "绩效总览", "路径分析", "信号明细", "失效预警"]
     active = persistent_tabs("signal_perf_tab", tabs)
 
+    # 新闻对账：只读映射表 + 管线抓取摘要，不依赖账本
+    if active == "新闻对账":
+        _render_news_recon()
+        return
     # 描述性页签只读静态快照，不依赖账本，账本为空也能正常展示
     if active == "分布热力":
         _render_breadth_heatmap()

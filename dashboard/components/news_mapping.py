@@ -1,0 +1,262 @@
+"""新闻 → 881 板块 → 九宫格状态 对账只读查表层。
+
+铁律（与 breadth_snapshot 相同）：
+  - 本模块为页面渲染路径，只读两类文件，禁止 import 抓取模块 data.fetch_zwtx_titles：
+      1) config/news_sector_map.json           静态映射词表（随仓库发布）
+      2) PERSIST_DIR/news_zwtx/zwtx_latest.json 每日管线抓取的朝闻天下摘要
+  - 全容错：任何文件缺失/损坏返回 EMPTY，不抛异常、不阻断页面。
+
+纯描述性：只做「新闻词 → 板块 → 当前状态」关联展示，不打分、不排序、不给买卖信号。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+MAP_PATH = PROJECT_ROOT / "config" / "news_sector_map.json"
+
+# 缓存：(path, mtime_ns, size) -> dict。管线覆写后自动失效。
+_CACHE: dict = {}
+
+EMPTY_MAP = {"_meta": {}, "words": {}}
+EMPTY_TITLES = {"_meta": {}, "dates": []}
+
+
+def _titles_path() -> Path:
+    try:
+        from config.settings import PERSIST_DIR
+        return Path(str(PERSIST_DIR)) / "news_zwtx" / "zwtx_latest.json"
+    except Exception:  # noqa: BLE001
+        return PROJECT_ROOT / ".persist" / "news_zwtx" / "zwtx_latest.json"
+
+
+def _read_valid(path: Path):
+    try:
+        if not path.exists():
+            return None
+        st = path.stat()
+        key = (str(path), st.st_mtime_ns, st.st_size)
+        if key in _CACHE:
+            return _CACHE[key]
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+        if not isinstance(d, dict):
+            return None
+        _CACHE[key] = d
+        return d
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def load_news_map() -> dict:
+    """静态映射词表 {word: [板块名,...]}；缺失/损坏返回 EMPTY_MAP。"""
+    d = _read_valid(MAP_PATH)
+    if not d or not isinstance(d.get("words"), dict):
+        return EMPTY_MAP
+    return d
+
+
+def load_latest_titles() -> dict:
+    """每日管线抓取的摘要文件；缺失/损坏返回 EMPTY_TITLES。"""
+    d = _read_valid(_titles_path())
+    if not d or not isinstance(d.get("dates"), list):
+        return EMPTY_TITLES
+    return d
+
+
+def titles_source() -> str:
+    d = load_latest_titles()
+    return "live" if d and d is not EMPTY_TITLES else "none"
+
+
+def _sector_name_to_code() -> dict:
+    """板块中文名 → 881code。读 em_industry_universe.json（{code: name}）。"""
+    try:
+        path = PROJECT_ROOT / "config" / "em_industry_universe.json"
+        d = _read_valid(path) or {}
+        return {str(v).strip(): str(k) for k, v in d.items()}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _all_titles_text(titles: dict) -> tuple:
+    """摘要文件 → (合并全文, 条目列表, 最新日期)。"""
+    lines: list = []
+    latest = ""
+    for day in titles.get("dates") or []:
+        if not latest:
+            latest = day.get("date", "")
+        for ep in day.get("episodes") or []:
+            for item in ep.get("items") or []:
+                if item:
+                    lines.append(item)
+    return ("\n".join(lines), lines, latest)
+
+
+def match_text(text: str, words: dict) -> list:
+    """在文本里做子串匹配 → [{word, sectors:[{code,name}]}]，按词首现顺序。"""
+    hits: list = []
+    seen_words: set = set()
+    for word, sector_names in (words or {}).items():
+        if not word or word not in text:
+            continue
+        if word in seen_words:
+            continue
+        seen_words.add(word)
+        hits.append({"word": word, "sector_names": list(sector_names or [])})
+    return hits
+
+
+def _sector_states() -> dict:
+    """全部板块当前九宫格状态 {sector_code: row_dict}。失败返回空 dict。
+
+    复用 StateMachine.calc_all_sectors_state()（自带 state_snapshot 快照缓存，
+    一致性校验：logic_version + 数据日期）。
+    """
+    try:
+        from model.state_machine import StateMachine
+        sm = StateMachine()
+        df = sm.calc_all_sectors_state()
+        if df is None or df.empty:
+            return {}
+        out = {}
+        for _, row in df.iterrows():
+            out[str(row.get("sector_code"))] = {
+                "state": (None if row.get("state") is None else str(row.get("state"))),
+                "raw_state": (None if row.get("raw_state") is None else str(row.get("raw_state"))),
+                "trend": (None if row.get("trend") is None else str(row.get("trend"))),
+                "pending_days": row.get("pending_days"),
+                "confirmed_days": row.get("confirmed_days"),
+                "date": (None if row.get("date") is None else str(row.get("date"))),
+            }
+        return out
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _named_companies(text: str) -> list:
+    """在文本中匹配股票简称（len>=3，剔除 *ST 前缀后匹配），去重保序。
+
+    返回 [{code, name, industry}]；industry 用 portfolio.industry_resolver 离线解析。
+    """
+    companies: list = []
+    name2code = _sector_name_to_code()
+    _code2name = {v: k for k, v in name2code.items()}
+    try:
+        from data.build_stock_hist import load_stock_names
+        names = load_stock_names()
+    except Exception:  # noqa: BLE001
+        return []
+    if not names:
+        return []
+    matched: list = []
+    seen_codes: set = set()
+    for code, name in names.items():
+        short = name.replace("*ST", "").replace("ST", "") if name.startswith(("*ST", "ST")) else name
+        if not short or len(short) < 3 or short not in text:
+            continue
+        if code in seen_codes:
+            continue
+        seen_codes.add(code)
+        matched.append((code, name))
+    if not matched:
+        return []
+    try:
+        from portfolio.industry_resolver import resolve_stock_industry_batch
+        ind_map = resolve_stock_industry_batch([c for c, _ in matched],
+                                               online_fallback=False) or {}
+    except Exception:  # noqa: BLE001
+        ind_map = {}
+    for code, name in matched[:30]:  # 防极端长文本刷屏，上限 30 只
+        industry = ""
+        ind = ind_map.get(code) if isinstance(ind_map, dict) else None
+        if isinstance(ind, tuple) and len(ind) >= 2:
+            # ind = (东财行业名, 881code)。展示优先 881 板块名（与九宫格口径一致）
+            if ind[1]:
+                industry = _code2name.get(str(ind[1]), str(ind[1]))
+            elif ind[0]:
+                industry = str(ind[0]) + "≈"
+        elif isinstance(ind, str):
+            industry = ind
+        companies.append({"code": code, "name": name, "industry": industry})
+    return companies
+
+
+def build_recon(text: str | None = None) -> dict:
+    """对账主入口。
+
+    text=None：用每日管线抓到的最新朝闻天下摘要（全部条目合并）。
+    text 传入：页面手动粘贴文本走同一链路（兜底 / 即时查询）。
+    """
+    if text:
+        merged, items, latest = text, [s.strip() for s in text.split("\n") if s.strip()], ""
+        source = "pasted"
+    else:
+        titles = load_latest_titles()
+        merged, items, latest = _all_titles_text(titles)
+        source = "live" if merged else "none"
+
+    result = {
+        "source": source,
+        "latest_date": latest,
+        "items": items,
+        "text_len": len(merged),
+        "matched": [],
+        "unmatched_words": [],
+        "companies": [],
+        "states_ok": False,
+        "states_date": "",
+    }
+    if not merged:
+        return result
+
+    words = load_news_map().get("words") or {}
+    hits = match_text(merged, words)
+    if not hits:
+        return result
+
+    name2code = _sector_name_to_code()
+    states = _sector_states()
+    result["states_ok"] = bool(states)
+    if states:
+        any_date = next(iter(states.values())).get("date")
+        result["states_date"] = str(any_date or "")
+
+    # 聚合：板块 → 命中词列表（一词多板块全列出；一板块多词合并）
+    agg: dict = {}
+    for h in hits:
+        if not h["sector_names"]:
+            result["unmatched_words"].append(h["word"])
+            continue
+        for sname in h["sector_names"]:
+            code = name2code.get(sname)
+            if code is None:
+                # 映射表写了未知名（不该发生，自检守着），降级为未知板块展示
+                key = "?" + sname
+                row = agg.setdefault(key, {
+                    "sector_code": "", "sector_name": sname, "words": [],
+                    "state": None, "raw_state": None, "trend": None,
+                    "pending_days": None, "confirmed_days": None,
+                })
+            else:
+                st = states.get(code) or {}
+                row = agg.setdefault(code, {
+                    "sector_code": code, "sector_name": sname, "words": [],
+                    "state": st.get("state"), "raw_state": st.get("raw_state"),
+                    "trend": st.get("trend"),
+                    "pending_days": st.get("pending_days"),
+                    "confirmed_days": st.get("confirmed_days"),
+                })
+            if h["word"] not in row["words"]:
+                row["words"].append(h["word"])
+
+    result["matched"] = list(agg.values())
+    result["companies"] = _named_companies(merged)
+    return result
+
+
+def clear_cache() -> None:
+    _CACHE.clear()
