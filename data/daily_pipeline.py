@@ -706,6 +706,21 @@ def main():
             )
         except Exception as e:  # noqa: BLE001
             steps.append(f"个股日线: 跳过({e})")
+
+        # 11. 板块分布快照重算（「板块生态观察」描述性页签用）：紧随个股日线之后，
+        # 用当天最新个股横截面重算 1% 分箱分布，原子写入持久卷。页面按文件 mtime
+        # 自动失效缓存，刷新即见新数据，无需重启。失败仅记日志，不影响主管线。
+        try:
+            from data.build_breadth_snapshot import refresh_live_snapshot
+            bs = refresh_live_snapshot()
+            if bs.get("ok"):
+                steps.append(
+                    f"分布快照: ok({bs.get('sectors')}板块/{bs.get('days')}日/至{bs.get('end')})"
+                )
+            else:
+                steps.append(f"分布快照: 跳过({bs.get('error')})")
+        except Exception as e:  # noqa: BLE001
+            steps.append(f"分布快照: 跳过({e})")
     except Exception as e:
         run_status = "failed"
         run_error = str(e)

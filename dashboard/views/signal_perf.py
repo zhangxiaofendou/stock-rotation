@@ -1,7 +1,15 @@
-"""信号绩效页面：基于 signal_performance 账本后验跟踪信号质量。
+"""板块生态观察：描述性分布视图 + 信号绩效后验跟踪（合并页）。
 
-页签：绩效总览 / 路径分析 / 信号明细 / 失效预警。
-所有数据来自已冻结的后续表现，不重算状态机、不混入回测模拟收益。
+2026-11-15 改版：新增「分布热力 / 形态轨迹 / 形态迁移」三个描述性页签，
+把板块内成分股当日涨跌幅的 1% 分箱分布呈现出来，供使用者观察变化过程。
+**严格不排序、不打分、不给买卖符号、不写硬阈值**——三轮历史验证
+（见 outputs/信号绩效改版验证/）表明分布/广度类指标无稳定预测力，
+方向随市场环境切换，因此这里只呈现过程，不赋予预测含义。
+
+原有 4 个页签（绩效总览 / 路径分析 / 信号明细 / 失效预警）保持不变，
+数据仍来自已冻结的 signal_performance 账本，不重算状态机、不混入回测模拟收益。
+
+描述性数据来自离线生成的 config/breadth_snapshot.json，云端零网络依赖。
 """
 
 import pandas as pd
@@ -15,6 +23,8 @@ from signal_tracker.performance import (
     path_analysis,
 )
 from dashboard.components.data_source_badge import render_src_badge
+from dashboard.components import breadth_snapshot as snap
+from dashboard.components import breadth_charts as charts
 
 
 @st.cache_data(ttl=3600)
@@ -195,6 +205,123 @@ def _render_alerts(perf: pd.DataFrame):
     )
 
 
+def _render_breadth_header():
+    """描述性页签的统一口径说明（必须标注快照日、覆盖缺口、免责声明）。"""
+    m = snap.meta()
+    if not m:
+        st.info("分布快照尚未生成。每日管线会在收盘后自动重算；如需立即生成，可运行 "
+                "`python -m data.build_breadth_snapshot --stock-dir <个股日线目录>`。")
+        return False
+    src = snap.active_source()
+    src_tag = "每日管线自动更新" if src == "live" else "随仓库发布的静态基线"
+    st.caption(
+        f"数据快照：{m.get('snapshot_start', '—')} ~ {m.get('snapshot_end', '—')} · "
+        f"{m.get('trading_days', '—')} 个交易日 · {m.get('sectors', '—')} 个板块 · "
+        f"{m.get('stocks', '—')} 只个股 · 来源：{src_tag}（收盘后更新，非实时）"
+    )
+    gen_at = m.get("generated_at", "")
+    if gen_at:
+        st.caption(f"本次生成：{gen_at}")
+    st.caption(
+        "口径：成分股当日涨跌幅按 1% 分箱等权统计；颜色/数值为该区间股票占比。"
+        "成分股按当前名单回溯，存在幸存者偏差；个股日线未复权。"
+    )
+    st.info(
+        "**纯描述性展示，不构成投资建议，也不含预测含义。** "
+        "历史验证（分档单调性 / 超额中性化 / 分年交叉 / 市场环境分层 / 打乱检验 / 按日聚类）"
+        "表明分布与广度类指标无稳定预测力，故本页不排序、不打分、不标注买卖。"
+    )
+    return True
+
+
+def _render_breadth_heatmap():
+    st.subheader("分布热力 · 1% 分箱")
+    render_src_badge("derived", base=["ths_kline"])
+    if not _render_breadth_header():
+        return
+    codes = snap.sector_codes()
+    if not codes:
+        st.info("快照中没有可用板块。")
+        return
+    c1, c2 = st.columns([3, 1])
+    with c1:
+        code = st.selectbox(
+            "板块", codes, key="breadth_heat_sector",
+            format_func=lambda c: f"{snap.sector_name(c)}（{c}）",
+        )
+    with c2:
+        window = st.selectbox("窗口", [40, 60, 120, 250], index=1,
+                              format_func=lambda x: f"近 {x} 日", key="breadth_heat_window")
+    fig = charts.heatmap(code, window)
+    if fig is None:
+        st.info("该板块暂无分布数据。")
+        return
+    st.plotly_chart(fig, width="stretch")
+    st.caption(
+        "读法：颜色越深表示该涨跌幅区间里的股票越多；色带整体向上移动=普涨扩散，"
+        "变宽=内部分化，向下移动=回落。涨用红、跌用绿（A 股习惯）。"
+    )
+
+
+def _render_breadth_trajectory():
+    st.subheader("形态轨迹 · 中位数与右尾占比")
+    render_src_badge("derived", base=["ths_kline"])
+    if not _render_breadth_header():
+        return
+    codes = snap.sector_codes()
+    if not codes:
+        st.info("快照中没有可用板块。")
+        return
+    c1, c2 = st.columns([3, 1])
+    with c1:
+        code = st.selectbox(
+            "板块", codes, key="breadth_traj_sector",
+            format_func=lambda c: f"{snap.sector_name(c)}（{c}）",
+        )
+    with c2:
+        window = st.selectbox("窗口", [60, 120, 250], index=1,
+                              format_func=lambda x: f"近 {x} 日", key="breadth_traj_window")
+    fig = charts.trajectory(code, window)
+    if fig:
+        st.plotly_chart(fig, width="stretch")
+    fig2 = charts.right_tail_chart(code, window)
+    if fig2:
+        st.plotly_chart(fig2, width="stretch")
+    st.caption(
+        "灰色虚线为全市场同口径基准，用来剥离大盘同步波动。"
+        "P10 / P90 可点图例展开，看分布宽度（一致性）。"
+    )
+
+
+def _render_breadth_transitions():
+    st.subheader("形态迁移 · 全板块清单")
+    render_src_badge("derived", base=["ths_kline"])
+    if not _render_breadth_header():
+        return
+    df = charts.shape_transitions()
+    if df.empty:
+        st.info("暂无形态数据（快照缺失或历史长度不足）。")
+        return
+    c1, c2 = st.columns(2)
+    with c1:
+        pos = st.multiselect("分布位置", ["低位", "中位", "高位"],
+                             default=[], key="breadth_shape_pos")
+    with c2:
+        direction = st.multiselect("近期方向", ["抬升", "走平", "回落"],
+                                   default=[], key="breadth_shape_dir")
+    show = df.copy()
+    if pos:
+        show = show[show["分布位置"].isin(pos)]
+    if direction:
+        show = show[show["近期方向"].isin(direction)]
+    st.caption(f"共 {len(show)} 个板块（按板块名称排序，非强弱排名）")
+    st.dataframe(show, hide_index=True, width="stretch")
+    st.caption(
+        "形态标签仅由「中位数相对自身近期区间的位置」和「近 3 日变化方向」生成，"
+        "是帮助看见变化的中性描述，不是信号、不含预测含义。"
+    )
+
+
 def _render_init_prompt():
     """账本为空（云端首次部署常见）时的自初始化引导。"""
     st.info(
@@ -234,21 +361,36 @@ def _run_init(force: bool = False):
 
 
 def render():
-    """信号绩效主入口。"""
-    st.title("📈 信号绩效")
-    st.caption("基于信号事件账本冻结的后续表现（T+1 开盘基准、T+5/T+20 收益、超额收益与成败判定）。"
-               "系统不重算状态机，仅后验跟踪；与回测模拟收益严格区分。")
+    """板块生态观察主入口（描述性分布 + 信号绩效后验，合并页）。"""
+    st.title("🔬 板块生态观察")
+    st.caption(
+        "左半：板块内成分股涨跌幅分布，纯描述性呈现变化过程，不排序、不打分、不含预测含义。"
+        "右半：原有信号绩效，基于冻结账本后验跟踪（T+1 开盘基准、T+5/T+20 收益、超额与成败判定），"
+        "与回测模拟收益严格区分。"
+    )
+
+    from dashboard.components.nav_state import persistent_tabs
+    tabs = ["分布热力", "形态轨迹", "形态迁移",
+            "绩效总览", "路径分析", "信号明细", "失效预警"]
+    active = persistent_tabs("signal_perf_tab", tabs)
+
+    # 描述性页签只读静态快照，不依赖账本，账本为空也能正常展示
+    if active == "分布热力":
+        _render_breadth_heatmap()
+        return
+    if active == "形态轨迹":
+        _render_breadth_trajectory()
+        return
+    if active == "形态迁移":
+        _render_breadth_transitions()
+        return
+
     perf = load_perf_df()
     if perf is None or perf.empty:
         _render_init_prompt()
         return
     perf["event_date"] = pd.to_datetime(perf["event_date"])
 
-    from dashboard.components.nav_state import persistent_tabs
-    active = persistent_tabs(
-        "signal_perf_tab",
-        ["绩效总览", "路径分析", "信号明细", "失效预警"],
-    )
     if active == "绩效总览":
         _render_overview(perf)
     elif active == "路径分析":
