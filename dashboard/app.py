@@ -793,6 +793,43 @@ def _render_realtime_ticker_fragment(live: bool):
         st.rerun(scope="fragment")
 
 
+def _startup_background_tasks(user: str) -> None:
+    """登录后后台串行执行的启动任务（2026-11-15 优化）。
+
+    原先这串网络/数据库重活在登录成功的同一次 rerun 里同步执行
+    （镜像恢复≤30s + 种子包 + 宇宙初始化≤15s + 持仓行业补全≤10s），
+    用户点登录后要等它们全跑完才看到页面——「登录转圈长」的主要来源。
+    现在移到后台线程，页面立即渲染；各项独立 try/except，失败走各自
+    原有兜底（自动刷新判定 / 回退缓存），不影响页面功能。
+    """
+    _lower_thread_priority()
+    try:
+        from data.storage.parquet_mirror import restore_parquet_from_mirror
+        _with_timeout(restore_parquet_from_mirror, seconds=30, default=None)
+    except Exception:
+        logger.warning("后台恢复 parquet 镜像失败（走原自动刷新逻辑）", exc_info=True)
+    try:
+        from data.seed_stock_data import restore_seed_if_needed
+        _seed = restore_seed_if_needed()
+        if _seed.get("restored"):
+            logger.info("已从种子包恢复个股日线 %s 只", _seed.get("restored"))
+    except Exception:
+        logger.warning("后台种子包恢复失败（不影响页面）", exc_info=True)
+    try:
+        _with_timeout(ensure_universe, seconds=15, default=None)
+    except Exception:
+        logger.warning("后台宇宙初始化失败（各处回退缓存）", exc_info=True)
+    try:
+        from dashboard.views.portfolio import autofill_missing_sectors
+        _filled = _with_timeout(
+            lambda: autofill_missing_sectors(user_id=user), seconds=10, default=0,
+        )
+        if _filled:
+            logger.info("后台已自动补全 %s 个持仓的行业信息", _filled)
+    except Exception:
+        logger.warning("后台持仓行业补全失败", exc_info=True)
+
+
 def main():
     """主入口"""
     # 页面配置
@@ -810,32 +847,14 @@ def main():
         return
     st.session_state["username"] = current_user
 
-    # Reboot/重部署后临时磁盘清空：先从云库镜像秒级拉回最新基数据，
-    # 再交给原自动刷新判缺补漏（通常只需补当天缺口，甚至直接跳过）。
-    # 防御式：失败仅记录，绝不阻断页面渲染。
-    # 墙钟超时双保险：每个文件下载走 parquet_mirror 表的 SELECT(data) 查询，
-    # 即便个别查询被 Supabase pooler 卡住（statement_timeout 已兜底 20s），
-    # 整个恢复流程最多 30s 即放弃并继续渲染（本地缺的文件交给后台自动刷新补齐）。
-    # 每会话只跑一次（2026-11-15 优化）：原先每次 rerun 都连一次云库列快照名，
-    # 本地文件齐全时纯属白打一次海外 DB 连接，登录后头几次交互会明显变慢。
-    if not st.session_state.get("_mirror_restore_done"):
-        st.session_state["_mirror_restore_done"] = True
-        try:
-            from data.storage.parquet_mirror import restore_parquet_from_mirror
-            _with_timeout(restore_parquet_from_mirror, seconds=30, default=None)
-        except Exception:
-            logger.warning("启动恢复 parquet 镜像失败（走原自动刷新逻辑）", exc_info=True)
-
-    # 个股日线/周期索引种子包：随仓库发布，云端启动即从 zip 释放，
-    # 不依赖云端联网或后台 daemon 线程（那两条路在重建时都不可靠）。
-    # 只补缺口、绝不覆盖已有文件；达标后直接跳过，一次会话可重复调用。
-    try:
-        from data.seed_stock_data import restore_seed_if_needed
-        _seed = restore_seed_if_needed()
-        if _seed.get("restored"):
-            logger.info(f"已从种子包恢复个股日线 {_seed['restored']} 只")
-    except Exception:  # noqa: BLE001
-        logger.warning("个股种子包恢复失败（不影响页面）", exc_info=True)
+    # 登录后启动任务（2026-11-15 优化）：网络/数据库类重活全部后台化，页面立即渲染。
+    # 每会话只触发一次；同步路径仅保留轻量快判断（种子包幂等标记、遗留状态清理、
+    # 自动刷新判定、个股补齐判定——它们毫秒级且会自行起后台线程）。
+    if not st.session_state.get("_startup_bg_done"):
+        st.session_state["_startup_bg_done"] = True
+        threading.Thread(
+            target=_startup_background_tasks, args=(current_user,), daemon=True,
+        ).start()
 
     # 重建会杀掉后台 daemon 线程，进度文件可能遗留 status="running"；
     # 先清掉，否则下面两个自动触发入口（以及用户手动刷新）全被死锁挡住。
@@ -846,27 +865,6 @@ def main():
 
     # 个股日线覆盖不足：每 10 分钟补一轮直到全市场抓齐（榜单依赖）
     _maybe_bootstrap_stock_hist()
-
-    # 启动时确保板块宇宙(同花顺行业)就绪，并刷新 SQLite 板块元数据
-    # 套线程池超时：即便个别数据源完全不通，最多卡 15s 即降级（回退缓存），
-    # 绝不无限转圈。全局 socket.setdefaulttimeout(12) 是主防线，这里双保险。
-    _with_timeout(ensure_universe, seconds=15, default=None)
-
-    # 持仓行业自检：每次会话首次进入时，扫描当前用户全部持仓，行业缺失的
-    # 按代码反查（东财/腾讯，带缓存）并写回账本——入口漏补的这里兜底固化。
-    # 超时 10s 保护；补全成功轻提示，失败静默绝不阻断启动。
-    if not st.session_state.get("_sector_autofill_done"):
-        try:
-            from dashboard.views.portfolio import autofill_missing_sectors
-            _filled = _with_timeout(
-                lambda: autofill_missing_sectors(user_id=current_user),
-                seconds=10, default=0,
-            )
-            if _filled:
-                st.toast(f"已自动补全 {_filled} 个持仓的行业信息")
-        except Exception:
-            pass
-        st.session_state["_sector_autofill_done"] = True
 
     # ================================================================
     # 侧边栏

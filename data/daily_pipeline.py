@@ -736,6 +736,17 @@ def main():
                 steps.append(f"朝闻摘要: 跳过({zt.get('error')})")
         except Exception as e:  # noqa: BLE001
             steps.append(f"朝闻摘要: 跳过({e})")
+
+        # 13. 九宫格状态快照预热：第 4 步更新 RS/趋势指标后 state_snapshot 因
+        # 数据日期变化而失效，否则当晚第一个访问九宫格页面的人要现场全量重算
+        # 90 板块（云端 2vCPU 可达 10s+）。这里主动算好写热，用户访问直接读。
+        # 失败仅记日志：页面自会现场重算，只是慢一次。
+        try:
+            from model.state_machine import StateMachine
+            StateMachine().calc_all_sectors_state()
+            steps.append("状态快照预热: ok")
+        except Exception as e:  # noqa: BLE001
+            steps.append(f"状态快照预热: 跳过({e})")
     except Exception as e:
         run_status = "failed"
         run_error = str(e)
