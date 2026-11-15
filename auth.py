@@ -449,14 +449,16 @@ def _cloud_banner_cached() -> Tuple[bool, str, Optional[dict]]:
     每次渲染登录页都新建 2 次海外 DB 连接（每次 TLS 握手 1-3 秒），打开登录页
     就白等好几秒。横幅是纯展示信息，5 分钟内允许略旧；注册/登录/持仓读写
     均不走此缓存，不受影响。返回 (ok, msg, counts|None)，None=计数查询失败。
+
+    2026-11-16 再优化：改用 pg_store.cloud_status() **一次连接**同时完成
+    「探活 + 统计」。原先两次独立 connect() = 两次 TLS 握手，实测海外库
+    单次建连约 5 秒 → 登录页白等约 10 秒（Streamlit 一直转圈）；合并后只建
+    一次连，约省一半等待。
     """
-    ok, msg = pg_store.healthcheck()
-    if not ok:
-        return ok, msg, None
     try:
-        return True, msg, pg_store.count_cloud_rows()
-    except Exception:
-        return True, msg, None
+        return pg_store.cloud_status()
+    except Exception as e:  # noqa: BLE001
+        return False, f"读取云库状态失败：{e}", None
 
 
 def _render_auth() -> None:
@@ -464,9 +466,19 @@ def _render_auth() -> None:
     st.caption("不同使用者使用独立账号，持仓互不干扰。密码本地哈希存储，不落明文。")
     st.caption(f"🔖 部署版本：{deploy_tag()}")
 
+    # 运行状态：让后台正在做的事看得见（2026-11-16）。
+    # 用户反馈「右上角一直转圈但不知道在跑什么」——这里把后台任务的当前步骤
+    # 显示在登录页最上方，即使未登录也能看到进度。
+    try:
+        from dashboard.components.runtime_status import render_runtime_status
+        render_runtime_status()
+    except Exception:  # noqa: BLE001
+        pass
+
     # 存储后端状态：让「数据会不会丢」一眼可见（5 分钟缓存，见 _cloud_banner_cached）
     if _use_pg():
-        ok, msg, c = _cloud_banner_cached()
+        with st.spinner("正在连接云数据库…"):
+            ok, msg, c = _cloud_banner_cached()
         if ok:
             if c is not None:
                 st.success(

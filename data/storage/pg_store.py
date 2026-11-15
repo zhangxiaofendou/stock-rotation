@@ -572,6 +572,11 @@ def count_cloud_rows() -> dict:
     """返回云端各表行数，供登录页/诊断器直观判断「数据是否还在」。
 
     连不上或表不存在时返回全 0（不抛异常），由调用方决定如何提示。
+
+    注意（2026-11-16）：登录页横幅此前调用 healthcheck() + count_cloud_rows()
+    两个独立函数，各自 connect() 一次 → **两次 TLS 握手**。实测海外库单次建连
+    约 5 秒，登录页因此白等约 10 秒（Streamlit 会一直显示 Stop 转圈）。
+    现提供 cloud_status() 合并为**一次连接**完成「探活 + 统计」，横幅改用它。
     """
     out = {"users": 0, "positions": 0, "transactions": 0}
     if not is_enabled():
@@ -591,6 +596,55 @@ def count_cloud_rows() -> dict:
     except Exception:
         pass
     return out
+
+
+def cloud_status() -> Tuple[bool, str, Optional[dict]]:
+    """一次连接同时完成「探活 + 各表行数统计」。
+
+    返回 (是否连通, 说明, 各表行数|None)。行数为 None 表示统计失败但连接正常。
+
+    为什么需要它：登录页横幅（auth._cloud_banner_cached）原先分别调
+    healthcheck() 和 count_cloud_rows()，两者各自建连 → 海外库上两次 TLS 握手
+    ≈ 10 秒白等。合并后只建一次连，登录页快约 5 秒。
+    """
+    out = {"users": 0, "positions": 0, "transactions": 0}
+    if not _DRIVER:
+        return False, "未安装 Postgres 驱动（psycopg / psycopg2）", None
+    if not get_database_url():
+        return False, "未配置 DATABASE_URL", None
+    try:
+        ensure_schema()
+        conn = connect()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT 1")
+                cur.fetchone()
+                for key, table in (("users", "app_users"),
+                                   ("positions", "portfolio_positions"),
+                                   ("transactions", "portfolio_transactions")):
+                    try:
+                        cur.execute("SELECT count(*) FROM %s" % table)
+                        out[key] = cur.fetchone()[0]
+                    except Exception:
+                        # 单表统计失败不影响整体（表可能还没建）
+                        out[key] = 0
+        finally:
+            conn.close()
+        return True, f"Postgres 已连通（驱动 {_DRIVER}）", out
+    except Exception as e:  # noqa: BLE001
+        msg = str(e)
+        hint = ""
+        low = msg.lower()
+        if "network is unreachable" in low or "could not translate host" in low or "timeout" in low:
+            hint = (
+                "  提示：Supabase 的直连地址（db.xxx.supabase.co）仅支持 IPv6，"
+                "Streamlit Cloud 走 IPv4 连不上。请在 Supabase 的 Connect 弹窗里改用"
+                "「Session pooler」或「Transaction pooler」提供的连接串"
+                "（形如 postgresql://postgres.xxxx:密码@aws-0-区域.pooler.supabase.com:5432/postgres）。"
+            )
+        elif "password authentication failed" in low:
+            hint = "  提示：数据库密码不对，请回 Supabase 重置或复制正确密码。"
+        return False, f"连接失败：{msg}{hint}", None
 
 
 # ============================================================

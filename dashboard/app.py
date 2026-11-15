@@ -136,9 +136,16 @@ class _PipelineProgressHandler(logging.Handler):
             state = _load_progress()
             if state.get("status") != "running":
                 return
-            state["current_step"] = record.getMessage()[:300]
+            msg = record.getMessage()[:300]
+            state["current_step"] = msg
             state["last_heartbeat"] = datetime.datetime.now().isoformat()
             _save_progress(state)
+            # 同步到通用运行状态（登录页也能看到进度）
+            try:
+                from dashboard.components.runtime_status import status_step
+                status_step(msg)
+            except Exception:
+                pass
         except Exception:
             pass
 
@@ -162,6 +169,14 @@ def _lower_thread_priority():
 def _background_pipeline_run():
     """后台线程入口：执行完整数据管线，实时更新进度文件。"""
     _lower_thread_priority()   # 低优先级跑管线，避免 2vCPU 下页面被饿死
+    from dashboard.components.runtime_status import status_begin, status_end, status_step
+    status_begin(
+        "正在更新全站数据（13 个步骤）",
+        steps=["板块行情", "基准指数", "RS/横截面指标", "价格趋势", "资金流",
+               "板块组/镜像", "九宫格状态快照", "信号绩效账本", "新闻对账",
+               "个股日线补齐", "周期索引重建", "分布快照重算", "板块生态预热"],
+        source="pipeline",
+    )
     try:
         _save_progress({
             "status": "running",
@@ -181,6 +196,7 @@ def _background_pipeline_run():
             state["finished_at"] = datetime.datetime.now().isoformat(timespec="seconds")
             state["current_step"] = "管线执行完成"
             _save_progress(state)
+            status_end("全部步骤完成")
         finally:
             logging.getLogger().removeHandler(handler)
     except Exception as e:
@@ -190,6 +206,7 @@ def _background_pipeline_run():
         state["finished_at"] = datetime.datetime.now().isoformat(timespec="seconds")
         state["error"] = f"{e}\n{traceback.format_exc()[-1500:]}"
         _save_progress(state)
+        status_end(f"失败：{e}", ok=False)
 
 
 # ============================================================
@@ -822,26 +839,39 @@ def _startup_background_tasks(user: str) -> None:
     用户点登录后要等它们全跑完才看到页面——「登录转圈长」的主要来源。
     现在移到后台线程，页面立即渲染；各项独立 try/except，失败走各自
     原有兜底（自动刷新判定 / 回退缓存），不影响页面功能。
+
+    2026-11-16：每步上报进度到 runtime_status.json，页面（含登录页）可显示
+    「正在做什么 / 第几步 / 已跑多久」，把右上角的 Stop 转圈变成可读的进度条。
     """
+    from dashboard.components.runtime_status import status_begin, status_end, status_step
     _lower_thread_priority()
+    status_begin(
+        "正在准备数据（登录后自动执行）",
+        steps=["恢复行情镜像", "恢复个股日线种子包", "初始化行业清单", "补全持仓行业"],
+        source="startup",
+    )
     try:
         from data.storage.parquet_mirror import restore_parquet_from_mirror
+        status_step("恢复行情镜像（最多 30 秒）", step_index=0)
         _with_timeout(restore_parquet_from_mirror, seconds=30, default=None)
     except Exception:
         logger.warning("后台恢复 parquet 镜像失败（走原自动刷新逻辑）", exc_info=True)
     try:
         from data.seed_stock_data import restore_seed_if_needed
+        status_step("恢复个股日线种子包", step_index=1)
         _seed = restore_seed_if_needed()
         if _seed.get("restored"):
             logger.info("已从种子包恢复个股日线 %s 只", _seed.get("restored"))
     except Exception:
         logger.warning("后台种子包恢复失败（不影响页面）", exc_info=True)
     try:
+        status_step("初始化行业清单（最多 15 秒）", step_index=2)
         _with_timeout(ensure_universe, seconds=15, default=None)
     except Exception:
         logger.warning("后台宇宙初始化失败（各处回退缓存）", exc_info=True)
     try:
         from dashboard.views.portfolio import autofill_missing_sectors
+        status_step("补全持仓行业信息（最多 10 秒）", step_index=3)
         _filled = _with_timeout(
             lambda: autofill_missing_sectors(user_id=user), seconds=10, default=0,
         )
@@ -849,6 +879,7 @@ def _startup_background_tasks(user: str) -> None:
             logger.info("后台已自动补全 %s 个持仓的行业信息", _filled)
     except Exception:
         logger.warning("后台持仓行业补全失败", exc_info=True)
+    status_end("准备完成")
 
 
 def main():
@@ -922,6 +953,14 @@ def main():
         # 数据状态与手动刷新
         st.markdown("### 📡 数据状态")
         render_src_badge("derived", base=["ths_kline", "em_flow"])
+
+        # 运行状态进度条（2026-11-16）：把后台正在做的事显示出来，
+        # 避免用户只看到右上角转圈却不知道在跑什么。
+        try:
+            from dashboard.components.runtime_status import render_runtime_status
+            render_runtime_status(auto_refresh=True)
+        except Exception:  # noqa: BLE001
+            pass
 
         source_date = get_latest_source_date()
         local_date, summary_df = get_local_data_status()
