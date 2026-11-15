@@ -686,11 +686,15 @@ def main():
         # 10. 个股日线（「上一轮上涨周期」榜单用）：一次后台任务循环补到覆盖达标。
         # 覆盖已足时仍只跑一轮增量；覆盖不足时循环，避免「用户关页面就停在半路」。
         try:
-            from data.build_stock_hist import fill_full_market, build_cycle_index, cycle_index_stale
+            from data.build_stock_hist import fill_full_market, build_cycle_index
             st_stats = fill_full_market()
-            # 索引缺失或明显落后于缓存（如云端残留旧索引）时重建，页面永远不用逐只算 ZigZag
-            if cycle_index_stale():
+            # 每日无条件重建周期索引：行情变动（翻倍股名单变化）与个股文件数无关，
+            # 只靠 cycle_index_stale（比数）判定会漏掉「内容过期」。全市场约 47s，
+            # 放在每交易日 22:00 管线里零压力，榜单才能日日跟上最新行情。
+            try:
                 build_cycle_index()
+            except Exception as e:  # noqa: BLE001
+                steps.append(f"周期索引重建失败（不影响主管线）: {e}")
             _rounds = int(st_stats.get("rounds", 1))
             _note = ("已补齐" if st_stats.get("done")
                      else str(st_stats.get("reason") or "本轮未达标"))

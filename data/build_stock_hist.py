@@ -540,14 +540,22 @@ def fill_full_market(min_stocks: int = 3000, max_rounds: int = 8,
         stats["failed"] += int(r.get("failed", 0))
         stats["skipped"] += int(r.get("skipped", 0))
 
-    # 日常：覆盖已足且索引不过时 → 只跑一轮增量，保持原有行为（不重复抓 5600 只）
-    if stats["cached"] >= min_stocks and not cycle_index_stale():
+    # 日常：覆盖已足 → 只跑一轮增量（不重复抓 5600 只）。
+    # 之前用「索引不过时」(cycle_index_stale) 才走此路径，会导致文件数不变、但行情
+    # 变了（翻倍股名单变动）时索引不刷新——stale 只看「行数/文件数」比，不比内容。
+    # 改为覆盖已足即走日常路径，并在返回前每日无条件重建一次周期索引（全市场约 47s，
+    # 放在后台任务里零压力），榜单才能日日跟上最新行情。
+    if stats["cached"] >= min_stocks:
         _accum(enrich_stock_hist())
         stats["rounds"] = 1
         stats["cached"] = _cached_stock_count()
         stats["done"] = True
         stats["reason"] = "覆盖已达标，执行常规增量"
         stats["elapsed"] = round(time.time() - started, 1)
+        try:
+            build_cycle_index()
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"日常增量后重建周期索引失败（不影响抓取）: {e}")
         return stats
 
     zero_rounds = 0
