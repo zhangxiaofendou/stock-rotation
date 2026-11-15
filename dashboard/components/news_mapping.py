@@ -21,6 +21,12 @@ MAP_PATH = PROJECT_ROOT / "config" / "news_sector_map.json"
 # 缓存：(path, mtime_ns, size) -> dict。管线覆写后自动失效。
 _CACHE: dict = {}
 
+# 板块状态跨渲染缓存：calc_all_sectors_state 快照失效时会全量重算 90 板块
+# （读 180 个 parquet，云端可达 10s+），Streamlit 每次 rerun 都进组件会重复算。
+# 手工 TTL 缓存（不用 st.cache_data：自检 patch 与无 runtime 环境行为更可控）。
+_STATES_CACHE: dict = {"rows": None, "at": 0.0}
+_STATES_TTL = 1800  # 30 分钟；每日管线 22:00 刷新指标后最多 30 分钟内自动换新
+
 EMPTY_MAP = {"_meta": {}, "words": {}}
 EMPTY_TITLES = {"_meta": {}, "dates": []}
 
@@ -114,8 +120,14 @@ def _sector_states() -> dict:
     """全部板块当前九宫格状态 {sector_code: row_dict}。失败返回空 dict。
 
     复用 StateMachine.calc_all_sectors_state()（自带 state_snapshot 快照缓存，
-    一致性校验：logic_version + 数据日期）。
+    一致性校验：logic_version + 数据日期）。外层再套 30 分钟 TTL 缓存：
+    快照失效后第一次全量重算较慢（云端 2vCPU 可达 10s+），之后 rerun 直接命中，
+    且管线换新数据后最多 30 分钟自动失效重取。
     """
+    import time as _time
+    now = _time.time()
+    if _STATES_CACHE["rows"] is not None and now - _STATES_CACHE["at"] < _STATES_TTL:
+        return _STATES_CACHE["rows"]
     try:
         from model.state_machine import StateMachine
         sm = StateMachine()
@@ -132,6 +144,7 @@ def _sector_states() -> dict:
                 "confirmed_days": row.get("confirmed_days"),
                 "date": (None if row.get("date") is None else str(row.get("date"))),
             }
+        _STATES_CACHE.update(rows=out, at=now)
         return out
     except Exception:  # noqa: BLE001
         return {}
@@ -260,3 +273,4 @@ def build_recon(text: str | None = None) -> dict:
 
 def clear_cache() -> None:
     _CACHE.clear()
+    _STATES_CACHE.update(rows=None, at=0.0)

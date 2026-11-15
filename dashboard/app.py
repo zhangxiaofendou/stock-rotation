@@ -143,8 +143,25 @@ class _PipelineProgressHandler(logging.Handler):
             pass
 
 
+def _lower_thread_priority():
+    """降低当前进程的调度优先级（后台管线专用）。
+
+    背景（2026-11-15）：CloudStudio 仅 2vCPU，后台管线（12 步：板块K线、90板块
+    RS/Trend、全市场个股抓取、周期索引重建、分布快照等）CPU 密集，一跑起来
+    Streamlit 页面请求就被饿死，用户感知为「全站卡死」。
+    Linux（云端）下 os.nice(10) 让出调度优先级，页面交互可正常抢占 CPU；
+    Windows/异常环境静默跳过。
+    """
+    try:
+        if hasattr(os, "nice"):
+            os.nice(10)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _background_pipeline_run():
     """后台线程入口：执行完整数据管线，实时更新进度文件。"""
+    _lower_thread_priority()   # 低优先级跑管线，避免 2vCPU 下页面被饿死
     try:
         _save_progress({
             "status": "running",
