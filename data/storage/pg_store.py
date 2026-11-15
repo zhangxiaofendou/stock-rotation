@@ -140,6 +140,76 @@ def _normalize_url(url: str) -> str:
     return url
 
 
+# ------------------------------------------------------------
+# DNS 预解析缓存（2026-11-15）
+# ------------------------------------------------------------
+# 容器出口 DNS 对云库域名（孟买 pooler）偶发「Temporary failure in name
+# resolution」，而 socket.getaddrinfo **没有超时参数**——DNS 卡住时一次建连能耗
+# 十几秒，页面每个要连库的操作都被拖住。这里做一层带墙钟超时的预解析：
+# 解析成功则把 IP 写进连接串的 hostaddr 参数（libpq 用 hostaddr 建连、用 host
+# 做 TLS 证书校验），后续连接完全绕过 DNS；解析超时/失败则退回普通连接，
+# 行为不劣于原来。
+_DNS_CACHE: dict = {"host": None, "ip": None, "at": 0.0}
+_DNS_TTL = 600.0       # IP 缓存 10 分钟（pooler 节点会轮换，过期重解析）
+_DNS_TIMEOUT = 3.0     # 预解析墙钟超时（秒）
+
+
+def _url_host(url: str) -> str:
+    """从连接串里取主机名（不做解析，纯字符串）。"""
+    try:
+        rest = url.split("://", 1)[-1]
+        rest = rest.split("@", 1)[-1]
+        hostport = rest.split("/", 1)[0]
+        if hostport.startswith("["):        # IPv6 字面量
+            return hostport.split("]")[0].lstrip("[")
+        return hostport.split(":", 1)[0]
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _resolve_host_cached(host: str):
+    """带墙钟超时的 DNS 预解析，返回 IP 或空串。"""
+    import socket as _socket
+
+    def _resolve():
+        infos = _socket.getaddrinfo(host, None, _socket.AF_INET)
+        return infos[0][4][0] if infos else ""
+
+    box: dict = {}
+
+    def _target():
+        try:
+            box["ip"] = _resolve()
+        except Exception:  # noqa: BLE001
+            box["ip"] = ""
+
+    t = threading.Thread(target=_target, daemon=True, name="pgdns")
+    t.start()
+    t.join(_DNS_TIMEOUT)
+    return str(box.get("ip") or "")
+
+
+def _with_hostaddr(url: str) -> str:
+    """给连接串补 hostaddr=<预解析 IP>（拿不到就不加）。"""
+    import time as _time
+    host = _url_host(url)
+    if not host or host.replace(".", "").isdigit():
+        return url
+    now = _time.time()
+    ip = None
+    if _DNS_CACHE.get("host") == host and (now - float(_DNS_CACHE.get("at", 0))) < _DNS_TTL:
+        ip = _DNS_CACHE.get("ip")
+    else:
+        ip = _resolve_host_cached(host)
+        _DNS_CACHE.update(host=host, ip=ip, at=now)
+    if not ip:
+        return url
+    if "hostaddr=" in url:
+        return url
+    sep = "&" if "?" in url else "?"
+    return f"{url}{sep}hostaddr={ip}"
+
+
 def is_enabled() -> bool:
     """当前是否应使用 Postgres 持久化。"""
     return bool(_DRIVER) and bool(get_database_url())
@@ -221,18 +291,22 @@ def _connect_once(url: str):
     last_err: Optional[Exception] = None
     for attempt in range(2):
         try:
+            # hostaddr：绕开 DNS 抖动（预解析 IP 已缓存在 _DNS_CACHE）
+            target = _with_hostaddr(url)
             try:
                 # psycopg3 / psycopg2 都支持 connect_timeout（秒）
                 conn = _connect(
-                    url, connect_timeout=5,
+                    target, connect_timeout=5,
                     keepalives=1, keepalives_idle=30,
                     keepalives_interval=10, keepalives_count=3,
                     tcp_user_timeout=15000,  # 毫秒，libpq>=12；不支持则走 fallback
                 )
             except (TypeError, ValueError):
-                conn = _connect(url, connect_timeout=5)
+                conn = _connect(target, connect_timeout=5)
         except Exception as e:  # noqa: BLE001
             last_err = e
+            # hostaddr 指向的节点可能已轮换 → 丢弃缓存，下一轮重新预解析
+            _DNS_CACHE.update(host=None, ip=None, at=0.0)
             msg = f"{type(e).__name__}: {e}".lower()
             # 超时 / 网络层错误才重试，业务错误（认证失败等）直接放弃
             if "timeout" in msg or "operational" in msg or "network" in msg or "refused" in msg or "unreachable" in msg:

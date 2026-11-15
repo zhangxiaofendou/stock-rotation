@@ -41,23 +41,89 @@ def _use_pg() -> bool:
         return False
 
 
-def _load_creds() -> dict:
-    if _use_pg():
-        try:
-            return pg_store.load_credentials()
-        except Exception:
-            # 云库暂时不可用时不静默放行，返回空集合让登录失败而非误放行
-            return {"users": {}}
+def _read_local_creds() -> dict:
+    """读持久卷上的本地凭据缓存（毫秒级）。只含 PBKDF2 哈希，不含明文密码。"""
     path = str(CREDENTIALS_PATH)
     if os.path.exists(path):
         try:
             with open(path, encoding="utf-8") as f:
                 data = json.load(f)
-            if isinstance(data, dict) and "users" in data:
+            if isinstance(data, dict) and isinstance(data.get("users"), dict):
                 return data
         except Exception:
             pass
     return {"users": {}}
+
+
+def _write_local_creds_cache(creds: dict) -> None:
+    """把云库账号表写回本地缓存（原子写）。云库是权威，本地只是快速通道。"""
+    if not isinstance(creds, dict) or not isinstance(creds.get("users"), dict):
+        return
+    path = str(CREDENTIALS_PATH)
+    d = os.path.dirname(path)
+    if d:
+        os.makedirs(d, exist_ok=True)
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(creds, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.remove(tmp)
+        except Exception:
+            pass
+
+
+_CREDS_SYNC_AT = {"ts": 0.0}
+
+
+def _schedule_creds_sync() -> None:
+    """后台异步把云库最新账号表同步回本地缓存（60 秒内不重复）。
+
+    云库仍是权威：若账号在云端被删除，同步后本地缓存也会移除它，下次登录即失败。
+    """
+    import threading
+    import time as _time
+    now = _time.time()
+    if now - float(_CREDS_SYNC_AT.get("ts", 0)) < 60:
+        return
+    _CREDS_SYNC_AT["ts"] = now
+
+    def _worker():
+        try:
+            creds = pg_store.load_credentials(force=True)
+            if creds and creds.get("users"):
+                _write_local_creds_cache(creds)
+        except Exception:
+            pass
+
+    threading.Thread(target=_worker, daemon=True, name="creds-sync").start()
+
+
+def _load_creds() -> dict:
+    """取账号表。
+
+    云库模式：**优先用持久卷上的本地凭据缓存**（毫秒级）。登录验证只是本地算
+    PBKDF2 哈希，不需要等云库建连——而云库域名（孟买 pooler）在容器里 DNS 偶发
+    抖动，一次建连可耗十几秒，这正是「点登录一直转圈」的主因。同时后台异步把云库
+    最新账号表同步回缓存，保持「云库是权威」的语义（云端删号 → 缓存同步移除）。
+
+    本地缓存为空（首次部署）时才同步查一次云库，之后缓存就绪，登录即秒开。
+    """
+    if _use_pg():
+        local = _read_local_creds()
+        if local.get("users"):
+            _schedule_creds_sync()
+            return local
+        try:
+            creds = pg_store.load_credentials()
+        except Exception:
+            # 云库暂时不可用时不静默放行，返回空集合让登录失败而非误放行
+            return {"users": {}}
+        _write_local_creds_cache(creds)
+        return creds
+    return _read_local_creds()
 
 
 def _save_creds(creds: dict) -> None:
@@ -178,6 +244,11 @@ def register(username: str, password: str) -> Tuple[bool, str]:
             return False, f"云数据库写入失败：{e}"
         if not created:
             return False, "该用户名已存在"
+        # 登录走本地凭据快速通道，新账号必须同步进本地缓存，否则注册后无法登录
+        try:
+            _write_local_creds_cache(pg_store.load_credentials(force=True))
+        except Exception:
+            pass
         return True, "注册成功"
     creds = _load_creds()
     if username in creds["users"]:
