@@ -842,44 +842,86 @@ def _startup_background_tasks(user: str) -> None:
 
     2026-11-16：每步上报进度到 runtime_status.json，页面（含登录页）可显示
     「正在做什么 / 第几步 / 已跑多久」，把右上角的 Stop 转圈变成可读的进度条。
+    同日：每步耗时记入 login_timing.json，登录成功后显示明细表。
     """
     from dashboard.components.runtime_status import status_begin, status_end, status_step
+    from dashboard.components.login_timing import record, finish_startup
     _lower_thread_priority()
     status_begin(
         "正在准备数据（登录后自动执行）",
         steps=["恢复行情镜像", "恢复个股日线种子包", "初始化行业清单", "补全持仓行业"],
         source="startup",
     )
+
+    # 每步耗时都记，失败也记（标注「失败」），try/finally 保证不漏。
     try:
         from data.storage.parquet_mirror import restore_parquet_from_mirror
         status_step("恢复行情镜像（最多 30 秒）", step_index=0)
-        _with_timeout(restore_parquet_from_mirror, seconds=30, default=None)
+        _t0 = time.time()
+        try:
+            _with_timeout(restore_parquet_from_mirror, seconds=30, default=None)
+            _note = ""
+        except Exception:
+            _note = "失败"
+            logger.warning("后台恢复 parquet 镜像失败（走原自动刷新逻辑）", exc_info=True)
+        finally:
+            record("恢复行情镜像", time.time() - _t0, _note)
     except Exception:
-        logger.warning("后台恢复 parquet 镜像失败（走原自动刷新逻辑）", exc_info=True)
+        logger.warning("后台镜像步骤计时失败", exc_info=True)
+
     try:
         from data.seed_stock_data import restore_seed_if_needed
         status_step("恢复个股日线种子包", step_index=1)
-        _seed = restore_seed_if_needed()
-        if _seed.get("restored"):
-            logger.info("已从种子包恢复个股日线 %s 只", _seed.get("restored"))
+        _t0 = time.time()
+        try:
+            _seed = restore_seed_if_needed()
+            _restored = int((_seed or {}).get("restored") or 0)
+            _note = f"恢复 {_restored} 只" if _restored else "无需恢复"
+            if _restored:
+                logger.info("已从种子包恢复个股日线 %s 只", _restored)
+        except Exception:
+            _note = "失败"
+            logger.warning("后台种子包恢复失败（不影响页面）", exc_info=True)
+        finally:
+            record("恢复个股日线种子包", time.time() - _t0, _note)
     except Exception:
-        logger.warning("后台种子包恢复失败（不影响页面）", exc_info=True)
+        logger.warning("后台种子包步骤计时失败", exc_info=True)
+
     try:
         status_step("初始化行业清单（最多 15 秒）", step_index=2)
-        _with_timeout(ensure_universe, seconds=15, default=None)
+        _t0 = time.time()
+        try:
+            _with_timeout(ensure_universe, seconds=15, default=None)
+            _note = ""
+        except Exception:
+            _note = "失败"
+            logger.warning("后台宇宙初始化失败（各处回退缓存）", exc_info=True)
+        finally:
+            record("初始化行业清单", time.time() - _t0, _note)
     except Exception:
-        logger.warning("后台宇宙初始化失败（各处回退缓存）", exc_info=True)
+        logger.warning("后台行业清单步骤计时失败", exc_info=True)
+
     try:
         from dashboard.views.portfolio import autofill_missing_sectors
         status_step("补全持仓行业信息（最多 10 秒）", step_index=3)
-        _filled = _with_timeout(
-            lambda: autofill_missing_sectors(user_id=user), seconds=10, default=0,
-        )
-        if _filled:
-            logger.info("后台已自动补全 %s 个持仓的行业信息", _filled)
+        _t0 = time.time()
+        try:
+            _filled = _with_timeout(
+                lambda: autofill_missing_sectors(user_id=user), seconds=10, default=0,
+            )
+            _note = f"补全 {_filled} 个" if _filled else "无需补全"
+            if _filled:
+                logger.info("后台已自动补全 %s 个持仓的行业信息", _filled)
+        except Exception:
+            _note = "失败"
+            logger.warning("后台持仓行业补全失败", exc_info=True)
+        finally:
+            record("补全持仓行业", time.time() - _t0, _note)
     except Exception:
-        logger.warning("后台持仓行业补全失败", exc_info=True)
+        logger.warning("后台持仓补全步骤计时失败", exc_info=True)
+
     status_end("准备完成")
+    finish_startup()
 
 
 def main():
@@ -959,6 +1001,13 @@ def main():
         try:
             from dashboard.components.runtime_status import render_runtime_status
             render_runtime_status(auto_refresh=True)
+        except Exception:  # noqa: BLE001
+            pass
+
+        # 本次登录耗时明细（2026-11-16）：登录成功后显示每个任务各花了几秒。
+        try:
+            from dashboard.components.login_timing import render_login_timing
+            render_login_timing(expanded=True)
         except Exception:  # noqa: BLE001
             pass
 

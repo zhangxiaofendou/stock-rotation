@@ -525,7 +525,21 @@ def _render_auth() -> None:
             submitted = st.form_submit_button("登录")
         if submitted:
             try:
+                # 登录耗时计时（2026-11-16）：开启新一轮，记录账号校验耗时。
+                # 全部 try/except 包裹，计时失败绝不影响登录本身。
+                try:
+                    import time as _t
+                    from dashboard.components.login_timing import begin_login, record
+                    begin_login()
+                    _t0 = _t.time()
+                except Exception:  # noqa: BLE001
+                    _t0 = None
                 ok, payload = login(u, p)
+                try:
+                    if _t0 is not None:
+                        record("账号密码校验", _t.time() - _t0)
+                except Exception:  # noqa: BLE001
+                    pass
                 if ok:
                     set_session((u or "").strip())  # 传用户名，非令牌
                     st.rerun()
