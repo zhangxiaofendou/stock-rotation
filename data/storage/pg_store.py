@@ -209,21 +209,8 @@ class PGUnavailable(RuntimeError):
     """Postgres 不可用（未配置 / 无驱动 / 连不上）。"""
 
 
-def connect():
-    """建立一个新连接；调用方负责关闭。
-
-    关键：必须设 connect_timeout 并捕获超时异常。
-    - Supabase 直连 pooler（pgbouncer）在抖动时新连接会挂死数分钟，
-      没 timeout 会让前端按钮一直转圈，无法 fail-fast 进降级。
-    - 简单重试 1 次抗瞬时抖动；二次失败立刻抛 PGUnavailable 让上层优雅降级。
-    """
-    if not _DRIVER:
-        raise PGUnavailable(
-            "未安装 Postgres 驱动。请在 requirements.txt 中加入 psycopg[binary] 或 psycopg2-binary。"
-        )
-    url = get_database_url()
-    if not url:
-        raise PGUnavailable("未配置 DATABASE_URL。")
+def _connect_once(url: str):
+    """一次性建连（原 connect() 主体）：重试 1 次抗瞬时抖动 + statement_timeout 兜底。"""
     last_err: Optional[Exception] = None
     for attempt in range(2):
         try:
@@ -250,6 +237,153 @@ def connect():
             pass
         return conn
     raise PGUnavailable(f"连接失败（重试 2 次均超时/网络错误）：{last_err}")
+
+
+# ============================================================
+# 极简线程安全连接池（2026-11-15 登录/全站提速）
+# ------------------------------------------------------------
+# 原先 connect() 每次查询都新建 SSL 连接：到海外 Supabase/Neon 的 TCP+TLS
+# 握手 1-3 秒/次，登录页、持仓页等高频查询白白叠加数秒延迟。
+# 这里自建一个不依赖驱动版本的微型池（psycopg2/psycopg3 通用，无新依赖）：
+#   - 空闲连接复用，取用时 SELECT 1 探活（一次 RTT 远低于重建 TLS）；
+#   - 归还前无条件 rollback（未提交事务回滚——与旧 close() 行为一致）；
+#   - 池满/探活失败/任何异常 → 退回一次性连接，行为不差于旧实现。
+# close() 语义由 _PooledConn 代理改为「归还池」，所有调用方代码零改动。
+# ============================================================
+_POOL_MAXSIZE = 4
+_POOL = None
+
+
+class _MiniPool:
+    def __init__(self, url: str):
+        self.url = url
+        self._idle: list = []
+        self._lock = threading.Lock()
+
+    def _alive(self, conn) -> bool:
+        try:
+            cur = conn.cursor()
+            cur.execute("SELECT 1")
+            cur.fetchone()
+            cur.close()
+            return True
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _discard(self, conn) -> None:
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def getconn(self):
+        with self._lock:
+            while self._idle:
+                conn = self._idle.pop()
+                if self._alive(conn):
+                    return conn
+                self._discard(conn)
+        # 无空闲连接：锁外建连（建连可达数秒，不能持锁）
+        return _connect_once(self.url)
+
+    @staticmethod
+    def _in_transaction(conn) -> bool:
+        """探测连接是否处于未决事务（psycopg2 方法 / psycopg3 属性 / 桩连接 False）。"""
+        try:
+            return conn.get_transaction_status() != 0  # psycopg2; 0=IDLE
+        except AttributeError:
+            pass
+        except Exception:  # noqa: BLE001
+            return True  # 有方法但调用失败：按未决处理，回滚保安全
+        try:
+            return bool(conn.transaction_status != 0)  # psycopg3 property
+        except Exception:  # noqa: BLE001
+            return False  # 探测不到（测试桩）→ 视为已收尾，不额外回滚
+
+    def putconn(self, conn) -> None:
+        if self._in_transaction(conn):
+            try:
+                conn.rollback()  # 归还前回滚未决事务（等价旧 close() 的隐式回滚）
+            except Exception:  # noqa: BLE001
+                self._discard(conn)
+                return
+        with self._lock:
+            if len(self._idle) < _POOL_MAXSIZE:
+                self._idle.append(conn)
+                return
+        self._discard(conn)
+
+    def clear(self) -> None:
+        with self._lock:
+            idle, self._idle = self._idle, []
+        for conn in idle:
+            self._discard(conn)
+
+
+class _PooledConn:
+    """连接代理：close() 归还池而非真关，调用方 `connect(); ...; conn.close()` 零改动。"""
+
+    def __init__(self, conn, pool: Optional[_MiniPool]):
+        self._conn = conn
+        self._pool = pool
+
+    def close(self) -> None:
+        conn, pool = self._conn, self._pool
+        self._conn = None
+        if conn is None:
+            return
+        if pool is not None:
+            pool.putconn(conn)
+        else:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+
+_pool_lock_obj = threading.Lock()
+
+
+def reset_pool() -> None:
+    """清空连接池（测试隔离 / 网络环境切换时用）。之后的 connect() 重新建连。"""
+    global _POOL
+    with _pool_lock_obj:
+        if _POOL is not None:
+            _POOL.clear()
+            _POOL = None
+
+
+def connect():
+    """取一个连接（池化复用）；调用方负责 close()（= 归还池）。
+
+    保留旧实现的全部保障：connect_timeout=5、瞬时抖动重试 1 次、
+    statement_timeout=20s 查询硬超时。池不可用/异常时退回一次性连接，
+    行为不差于旧实现。
+    """
+    global _POOL
+    if not _DRIVER:
+        raise PGUnavailable(
+            "未安装 Postgres 驱动。请在 requirements.txt 中加入 psycopg[binary] 或 psycopg2-binary。"
+        )
+    url = get_database_url()
+    if not url:
+        raise PGUnavailable("未配置 DATABASE_URL。")
+    pool = None
+    conn = None
+    try:
+        with _pool_lock_obj:
+            if _POOL is None:
+                _POOL = _MiniPool(url)
+            pool = _POOL
+        conn = pool.getconn()
+    except Exception:  # noqa: BLE001 池内建连失败：走一次性直连路径（含原重试逻辑）
+        conn = None
+    if conn is None:
+        return _PooledConn(_connect_once(url), None)
+    return _PooledConn(conn, pool)
 
 
 def ensure_schema(force: bool = False) -> None:

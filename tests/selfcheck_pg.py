@@ -276,6 +276,7 @@ def main():
         raise RuntimeError("network is unreachable")
 
     pg._connect = boom
+    pg.reset_pool()   # 池化后必须显式清池：否则可能复用旧桩连接绕过失败路径（假绿）
     pg.invalidate_credentials_cache()
     import importlib
     import auth as auth_mod
