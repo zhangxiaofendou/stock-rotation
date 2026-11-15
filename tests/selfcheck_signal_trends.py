@@ -377,6 +377,9 @@ def test_bootstrap_trigger(tmp: str):
                 self.target()
 
     def _run(persist_dir, has_file=False, cached_count=None):
+        # 每个场景模拟一次独立判定周期：清掉 60 秒判定节流标记（2026-11-15 切页
+        # 提速加入的会话节流），否则同一 mock 会话内后续场景被节流挡住（假红）
+        app.st.session_state.pop("_bootstrap_check_at", None)
         pdir = os.path.join(persist_dir, "parquet")
         sdir = os.path.join(pdir, "stock_hist")
         os.makedirs(sdir, exist_ok=True)

@@ -388,8 +388,19 @@ def _maybe_auto_refresh_on_stale():
 
     轻量重试：每次会话用「上次触发时间」做节流——若距上次触发已超 6 小时且
     数据仍过期，会再次触发（解决「只试一次就放弃」的问题）。侧栏显示实时进度。
+
+    判定节流（2026-11-15 切页提速）：data_is_current 要扫 trend/rs 两目录约 180 个
+    parquet 的日期列，get_local_data_status 还要查 SQLite——每次 rerun 都判定一遍
+    是「切换页面慢」的固定大头。判定结果 10 分钟内不可能变化，会话级 10 分钟节流。
     """
     try:
+        # 判定节流：10 分钟内不重复扫描（Reboot/新会话首次 rerun 必然正常判定）
+        now_ts = time.time()
+        last_check = st.session_state.get("_stale_check_at")
+        if last_check is not None and (now_ts - float(last_check)) < 600:
+            return
+        st.session_state["_stale_check_at"] = now_ts
+
         # 0) 管线正在跑则不打扰
         progress = _load_progress()
         if progress.get("status") == "running":
@@ -464,8 +475,18 @@ def _maybe_bootstrap_stock_hist():
     期间若 Studio 重建 / Reboot 会直接杀掉后台线程；24h 硬节流会让「抓了一半」永久
     卡住不再重试。改为「只要覆盖仍不足就每 10 分钟再补一轮」，增量抓取会接着上次的
     进度走，直到覆盖达标后本函数自然不再触发。
+
+    判定节流（2026-11-15 切页提速）：`_stock_hist_cached_count()` 要 listdir 整个
+    stock_hist 目录（5600+ 文件），每次 rerun 都扫一遍是切页固定开销。覆盖数
+    60 秒内不可能变化，会话级 60 秒节流（覆盖仍不足时 10 分钟触发节流不受影响）。
     """
     try:
+        now_ts = time.time()
+        last_check = st.session_state.get("_bootstrap_check_at")
+        if last_check is not None and (now_ts - float(last_check)) < 60:
+            return
+        st.session_state["_bootstrap_check_at"] = now_ts
+
         _reap_stale_pipeline()
         if _load_progress().get("status") == "running":
             return
