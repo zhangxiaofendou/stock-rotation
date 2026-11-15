@@ -303,6 +303,56 @@ def render_diagnostics_panel(in_sidebar: bool = False) -> None:
         st.caption("完整报告（可全选复制）")
         st.code(text, language="text")
 
+    # 本地 → 云库 账本合并（2026-11-15）：Secrets 丢失导致系统降级本地存储期间，
+    # 用户在本地账本上的新增流水需要在 DATABASE_URL 恢复后合并回云库。
+    # 幂等差集插入（只增不删），重复点不会插重；云库未启用时隐藏。
+    if in_sidebar:
+        try:
+            from data.storage.pg_store import is_enabled as _pg_enabled
+            if _pg_enabled():
+                _render_ledger_sync_block()
+        except Exception:
+            pass
+
+
+def _render_ledger_sync_block() -> None:
+    """侧栏「本地 → 云库账本合并」按钮（仅在云库启用时由调用方显示）。"""
+    st.markdown("---")
+    with st.expander("🔁 本地账本合并到云库"):
+        st.caption(
+            "把本地存储模式下新增的持仓流水合并进云库：逐笔比对，只补云库缺失的，"
+            "不覆盖不删除；重复点击不会插重。适用于「云库配置丢失降级本地」的恢复场景。"
+        )
+        user = st.session_state.get(_SESSION_KEY) or ""
+        col1, col2 = st.columns(2)
+        with col1:
+            do_dry = st.button("先查差异", key="ledger_sync_dry")
+        with col2:
+            do_sync = st.button("执行合并", key="ledger_sync_run")
+        if not (do_dry or do_sync):
+            return
+        if not user:
+            st.warning("未获取到当前登录用户，请重新登录后再试。")
+            return
+        with st.spinner("正在比对两侧账本…"):
+            try:
+                from portfolio.ledger_sync import sync_local_ledger_to_pg
+                r = sync_local_ledger_to_pg(user, dry_run=bool(do_dry and not do_sync))
+            except Exception as e:
+                st.error(f"同步执行失败：{e}")
+                return
+        if r.get("ok"):
+            verb = "将插入" if (do_dry and not do_sync) else "已插入"
+            st.success(
+                f"{verb} {r.get('inserted', 0)} 笔 ｜ "
+                f"本地 {r.get('local', 0)} 笔 ｜ 云库原有 {r.get('cloud', 0)} 笔 ｜ "
+                f"跳过重复 {r.get('skipped', 0)} 笔"
+            )
+        else:
+            st.error(f"同步未完全成功（{r.get('errors', 0)} 笔失败），详情见下方")
+        for d in (r.get("detail") or [])[:10]:
+            st.caption("· " + str(d))
+
 
 @st.cache_data(ttl=300, show_spinner=False)
 def _cloud_banner_cached() -> Tuple[bool, str, Optional[dict]]:
