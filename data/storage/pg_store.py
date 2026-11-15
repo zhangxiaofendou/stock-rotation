@@ -19,6 +19,7 @@ import os
 import secrets
 import threading
 import time
+
 from typing import Any, List, Optional, Sequence, Tuple
 
 import pandas as pd
@@ -210,12 +211,26 @@ class PGUnavailable(RuntimeError):
 
 
 def _connect_once(url: str):
-    """一次性建连（原 connect() 主体）：重试 1 次抗瞬时抖动 + statement_timeout 兜底。"""
+    """一次性建连（原 connect() 主体）：重试 1 次抗瞬时抖动 + statement_timeout 兜底。
+
+    追加 TCP keepalive / tcp_user_timeout（2026-11-15）：网络设备静默丢弃半开
+    连接时，任何查询读操作都会无限挂死——keepalive 让 OS 主动探活断链并报错，
+    tcp_user_timeout（Linux/云端生效）给所有读加硬上限。参数不被 libpq 支持
+    （旧版本/Windows）时自动退回普通建连，行为不劣于旧实现。
+    """
     last_err: Optional[Exception] = None
     for attempt in range(2):
         try:
-            # psycopg3 / psycopg2 都支持 connect_timeout（秒）
-            conn = _connect(url, connect_timeout=5)
+            try:
+                # psycopg3 / psycopg2 都支持 connect_timeout（秒）
+                conn = _connect(
+                    url, connect_timeout=5,
+                    keepalives=1, keepalives_idle=30,
+                    keepalives_interval=10, keepalives_count=3,
+                    tcp_user_timeout=15000,  # 毫秒，libpq>=12；不支持则走 fallback
+                )
+            except (TypeError, ValueError):
+                conn = _connect(url, connect_timeout=5)
         except Exception as e:  # noqa: BLE001
             last_err = e
             msg = f"{type(e).__name__}: {e}".lower()
@@ -254,6 +269,29 @@ _POOL_MAXSIZE = 4
 _POOL = None
 
 
+# 探活/归还专用超时机制：云库（Supabase pgbouncer）闲置数分钟后会从服务端
+# 断开连接，池中连接变成「半开」——在半开连接上执行 SELECT 1 / rollback 会
+# 无限挂死（psycopg 用自有 socket 超时，不吃全局 setdefaulttimeout；服务端
+# statement_timeout 也管不到已断开的会话）。所有池内网络动作都必须套墙钟超时，
+# 超时即判定连接死亡并丢弃，绝不把挂死风险暴露给页面线程。
+# 用一次性 daemon 线程而非线程池：挂死线程会永久占用池 worker，daemon 线程
+# 则随进程退出自动回收，且 ping 是毫秒级低频操作，线程创建开销可忽略。
+def _run_bounded(fn, seconds: float = 5.0) -> bool:
+    """在带墙钟超时的 daemon 线程里跑 fn，seconds 秒内不完成视为失败。"""
+    box: dict = {}
+
+    def _target():
+        try:
+            box["ok"] = bool(fn())
+        except Exception:  # noqa: BLE001
+            box["ok"] = False
+
+    t = threading.Thread(target=_target, daemon=True, name="pgpool-ping")
+    t.start()
+    t.join(seconds)
+    return box.get("ok", False)
+
+
 class _MiniPool:
     def __init__(self, url: str):
         self.url = url
@@ -261,18 +299,21 @@ class _MiniPool:
         self._lock = threading.Lock()
 
     def _alive(self, conn) -> bool:
-        try:
+        def _ping():
             cur = conn.cursor()
             cur.execute("SELECT 1")
             cur.fetchone()
             cur.close()
             return True
-        except Exception:  # noqa: BLE001
-            return False
+
+        ok = _run_bounded(_ping, 5.0)
+        if not ok:
+            self._discard(conn)  # 挂死/报错的连接直接丢弃，绝不回池
+        return ok
 
     def _discard(self, conn) -> None:
         try:
-            conn.close()
+            conn.close()  # 半开连接 close 是本地操作，通常立即返回
         except Exception:  # noqa: BLE001
             pass
 
@@ -301,10 +342,11 @@ class _MiniPool:
             return False  # 探测不到（测试桩）→ 视为已收尾，不额外回滚
 
     def putconn(self, conn) -> None:
+        # 归还动作也可能踩到半开连接（rollback 读挂死），同样套墙钟超时：
+        # 5 秒内没完成回滚视为连接已死，丢弃不回池，绝不让 close() 卡住调用方。
         if self._in_transaction(conn):
-            try:
-                conn.rollback()  # 归还前回滚未决事务（等价旧 close() 的隐式回滚）
-            except Exception:  # noqa: BLE001
+            ok = _run_bounded(lambda: (conn.rollback() or True), 5.0)
+            if not ok:
                 self._discard(conn)
                 return
         with self._lock:
