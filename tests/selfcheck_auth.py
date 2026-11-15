@@ -51,6 +51,21 @@ st_mock.columns.side_effect = lambda spec, **kw: [
 ]
 st_mock.tabs.side_effect = lambda labels, **kw: [mock.MagicMock() for _ in labels]
 st_mock.sidebar.button.return_value = False
+# st.cache_data 直通：真实 Streamlit 里 @st.cache_data 装饰后仍是可调用函数，
+# MagicMock 会把被装饰函数替换成 MagicMock → 调用它返回 MagicMock 而非真实返回值，
+# 表现为 `ValueError: not enough values to unpack (expected 3, got 0)`。
+# 同时兼容 @st.cache_data(ttl=...) 与 @st.cache_data 两种写法。
+def _cache_passthrough(*args, **kwargs):
+    if len(args) == 1 and callable(args[0]) and not kwargs:
+        return args[0]
+    return lambda f: f
+st_mock.cache_data = _cache_passthrough
+st_mock.cache_resource = _cache_passthrough
+# st.secrets 必须是「空」：MagicMock 的 .get() 真值恒为 True，
+# 会被 pg_store.get_database_url() 当成 DATABASE_URL → 去连一个假库，
+# 表现为 `missing "=" after "<MagicMock" in connection info string`。
+# 空 dict 表示本地无 secrets，走本地 SQLite 分支（正是无头自检想要的）。
+st_mock.secrets = {}
 sys.modules["streamlit"] = st_mock
 
 # 3) import 项目模块（项目根 = tests/ 的上一级）
