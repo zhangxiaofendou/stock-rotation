@@ -360,7 +360,7 @@ def _render_market_overview():
         ))
         fig_dist.update_layout(height=350, margin={"l": 10, "r": 10, "t": 10, "b": 60},
                                xaxis={"tickangle": 30}, yaxis_title="板块数量")
-        st.plotly_chart(fig_dist, width="stretch")
+        st.plotly_chart(fig_dist, width="stretch", key="mt_state_dist")
         pie_df = dist_df[dist_df["count"] > 0]
         fig_pie = px.pie(
             pie_df, values="count", names="state",
@@ -373,7 +373,7 @@ def _render_market_overview():
             customdata=[[s] for s in pie_df["sectors"]],
             hovertemplate=("<b>%{label}</b><br>板块数：%{value}（%{percent}）<br>"
                            "行业（最近交易日涨幅）：<br>%{customdata[0]}<extra></extra>"))
-        st.plotly_chart(fig_pie, width="stretch")
+        st.plotly_chart(fig_pie, width="stretch", key="mt_state_pie")
     if len(_loaded) >= 8:
         (market_status, state_df, state_dist, up_count, down_count,
          flat_count, group_stats, breadth_lists) = _loaded[:8]
@@ -477,7 +477,7 @@ def _render_market_overview():
             yaxis_title="板块数量",
             hoverlabel={"align": "left"},
         )
-        st.plotly_chart(fig_bar, width="stretch")
+        st.plotly_chart(fig_bar, width="stretch", key="mt_trend_bar")
         st.caption("💡 鼠标悬浮到柱子上，可查看该方向下的具体板块与当日涨跌幅。")
 
     # ================================================================
@@ -531,7 +531,7 @@ def _render_market_overview():
             height=400,
             margin={"l": 40, "r": 40, "t": 40, "b": 40},
         )
-        st.plotly_chart(fig_radar, width="stretch")
+        st.plotly_chart(fig_radar, width="stretch", key="mt_group_radar")
 
         # 表格形式展示
         table_data = []

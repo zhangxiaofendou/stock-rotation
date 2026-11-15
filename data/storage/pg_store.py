@@ -29,12 +29,15 @@ import pandas as pd
 # ------------------------------------------------------------
 _DRIVER = None
 _connect = None
+# psycopg3 是否支持 prepare_threshold（关闭服务端预处理语句）
+_supports_prepare_threshold = False
 
 try:  # psycopg 3
     import psycopg as _pg3
 
     _DRIVER = "psycopg3"
     _connect = _pg3.connect
+    _supports_prepare_threshold = True
 except Exception:
     try:  # psycopg2
         import psycopg2 as _pg2
@@ -293,6 +296,12 @@ def _connect_once(url: str):
         try:
             # hostaddr：绕开 DNS 抖动（预解析 IP 已缓存在 _DNS_CACHE）
             target = _with_hostaddr(url)
+            # prepare_threshold=None：关闭 psycopg3 服务端预处理语句。
+            # Supabase 的 PgBouncer 跑在**事务池模式**，后端连接被回收复用，
+            # 预处理语句名（_pg3_0 等）残留 → 复用同一后端时报
+            # `prepared statement "_pg3_0" already exists`。
+            # 连接池 + 预处理语句二者不可兼得，这是标准解法。
+            extra = ({"prepare_threshold": None} if _supports_prepare_threshold else {})
             try:
                 # psycopg3 / psycopg2 都支持 connect_timeout（秒）
                 conn = _connect(
@@ -300,9 +309,10 @@ def _connect_once(url: str):
                     keepalives=1, keepalives_idle=30,
                     keepalives_interval=10, keepalives_count=3,
                     tcp_user_timeout=15000,  # 毫秒，libpq>=12；不支持则走 fallback
+                    **extra,
                 )
             except (TypeError, ValueError):
-                conn = _connect(target, connect_timeout=5)
+                conn = _connect(target, connect_timeout=5, **extra)
         except Exception as e:  # noqa: BLE001
             last_err = e
             # hostaddr 指向的节点可能已轮换 → 丢弃缓存，下一轮重新预解析

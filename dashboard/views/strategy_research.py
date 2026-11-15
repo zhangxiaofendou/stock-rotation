@@ -178,7 +178,7 @@ def _render_equity_chart(result):
         legend=dict(orientation="h", y=1.02), hovermode="x unified",
     )
     fig.update_yaxes(title_text="净值")
-    st.plotly_chart(fig, use_container_width=True)
+    st.plotly_chart(fig, use_container_width=True, key="sr_equity_curve")
 
 
 def _render_annual(m: dict):
@@ -194,7 +194,7 @@ def _render_annual(m: dict):
     fig.add_trace(go.Bar(x=df["年度"], y=df["收益"] * 100, marker_color=colors))
     fig.update_layout(title="分年度收益（红涨绿跌）", height=300,
                       margin=dict(l=40, r=20, t=40, b=30), yaxis_title="%")
-    st.plotly_chart(fig, use_container_width=True)
+    st.plotly_chart(fig, use_container_width=True, key="sr_annual_returns")
 
 
 def _render_contributions(result):
@@ -210,7 +210,7 @@ def _render_contributions(result):
     fig.add_trace(go.Bar(x=top["板块"], y=top["contribution"] * 100, marker_color=colors))
     fig.update_layout(title="收益贡献 Top10（权重×区间涨幅）", height=320,
                       margin=dict(l=40, r=20, t=40, b=80), yaxis_title="%")
-    st.plotly_chart(fig, use_container_width=True)
+    st.plotly_chart(fig, use_container_width=True, key="sr_contributions")
 
 
 def _render_trades(result):
@@ -280,7 +280,7 @@ def _render_replay():
         fig.add_trace(go.Bar(x=df["状态"], y=df["数量"], marker_color=colors))
         fig.update_layout(title=f"{rep_date_str} 各状态板块数量", height=300,
                           margin=dict(l=40, r=20, t=40, b=60))
-        st.plotly_chart(fig, use_container_width=True)
+        st.plotly_chart(fig, use_container_width=True, key="sr_state_counts")
 
     st.subheader("镜像对（关联组内④↔⑥ / ③↔⑦）")
     render_src_badge("derived", base=["ths_kline", "em_flow"])

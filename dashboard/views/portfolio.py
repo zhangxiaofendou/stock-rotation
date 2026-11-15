@@ -682,8 +682,14 @@ def _hex_rgba(hex_color: str, alpha: float) -> str:
     return f"rgba({r},{g},{b},{alpha})"
 
 
-def _render_grid_scatter(analysis: pd.DataFrame, col: str, label: str):
-    """把持仓标的按其所属行业的九宫格状态，画在 3×3 网格上（单版）。"""
+def _render_grid_scatter(analysis: pd.DataFrame, col: str, label: str,
+                         chart_key: str = "single"):
+    """把持仓标的按其所属行业的九宫格状态，画在 3×3 网格上（单版）。
+
+    chart_key：Streamlit 元素 ID 用的 key。**并排对照必须给不同值**——
+    两版数据恰好相同时，两张图的参数完全一致，Streamlit 会算出相同的元素 ID
+    并抛 DuplicateElementIDError（重复元素 ID 报错）。
+    """
     import plotly.graph_objects as go  # 懒加载:plotly ~10MB,仅在使用此函数时加载
     st.markdown(f"**{label}**", unsafe_allow_html=True)
     df = analysis.copy()
@@ -794,7 +800,7 @@ def _render_grid_scatter(analysis: pd.DataFrame, col: str, label: str):
         plot_bgcolor="white", paper_bgcolor="white",
         hovermode="closest",
     )
-    st.plotly_chart(fig, width="stretch")
+    st.plotly_chart(fig, width="stretch", key=f"portfolio_grid_{chart_key}")
 
     if not missing.empty:
         names = "、".join(
@@ -826,9 +832,11 @@ def _render_portfolio_grid(analysis: pd.DataFrame):
         )
         c1, c2 = st.columns(2)
         with c1:
-            _render_grid_scatter(analysis, "sector_state", "✅ 已确认（平滑后）")
+            _render_grid_scatter(analysis, "sector_state", "✅ 已确认（平滑后）",
+                                  chart_key="confirmed")
         with c2:
-            _render_grid_scatter(analysis, "raw_sector_state", "🔶 原始 · 未防抖")
+            _render_grid_scatter(analysis, "raw_sector_state", "🔶 原始 · 未防抖",
+                                  chart_key="raw")
         return
 
     # 单版：跟随全局口径
@@ -838,7 +846,7 @@ def _render_portfolio_grid(analysis: pd.DataFrame):
         f"当前口径：{label} ｜ 悬浮任一持仓点可看该格全部标的 ｜ 左侧栏可切换版本"
         + (" ｜ 观察版仅供对照，不是交易依据" if col == "raw_sector_state" else "")
     )
-    _render_grid_scatter(analysis, col, label)
+    _render_grid_scatter(analysis, col, label, chart_key="single")
 
 
 def _render_state_transitions(analysis: pd.DataFrame, n_changes: int = 3):
@@ -959,7 +967,7 @@ def _render_transition_timeline(runs_map: dict):
                 "xanchor": "center", "x": 0.5},
         bargap=0.35,
     )
-    st.plotly_chart(fig, width="stretch")
+    st.plotly_chart(fig, width="stretch", key="portfolio_transition_timeline")
 
 
 def _render_pending_items(service: PortfolioHoldings):

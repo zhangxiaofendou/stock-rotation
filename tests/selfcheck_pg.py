@@ -124,11 +124,26 @@ def main():
     def fake_connect(url, **kwargs):
         c = FakeConn(state)
         conns.append(c)
+        connect_kwargs.append(kwargs)
         return c
 
+    connect_kwargs = []
     pg._connect = fake_connect
     pg._schema_ready = False
+    pg.reset_pool()   # 清池：确保下面的建连真的走 _connect_once，而不是复用旧连接
     check("配置 DATABASE_URL 后 is_enabled() 为 True", pg.is_enabled() is True)
+
+    # ---- 3b. PgBouncer 事务池模式兼容：必须关闭服务端预处理语句 ----
+    # Supabase 的 PgBouncer 跑事务池模式，后端连接被回收复用，预处理语句名
+    # （_pg3_0 等）残留在后端 → 复用时抛
+    # `prepared statement "_pg3_0" already exists`。连接池 + 预处理语句不可兼得。
+    pg.healthcheck()   # 触发一次真实建连
+    if pg._supports_prepare_threshold:
+        check("psycopg3 建连已关闭服务端预处理语句（prepare_threshold=None）",
+              any(kw.get("prepare_threshold") is None for kw in connect_kwargs),
+              str(connect_kwargs[:1] if connect_kwargs else "no connect call"))
+    else:
+        check("非 psycopg3 驱动时跳过预处理语句参数（psycopg2 不支持）", True)
 
     # 建表 SQL 可执行
     pg.ensure_schema(force=True)

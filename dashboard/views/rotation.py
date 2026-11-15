@@ -423,6 +423,7 @@ def _show_zoom_dialog(title: str, subtitle: str, small_dates, small_closes, colo
         _large_trend_chart(small_dates, small_closes, color, title),
         width="stretch",
         config={"displayModeBar": True, "scrollZoom": True},
+        key="zoom_dialog_chart",
     )
     st.caption("可滚轮缩放、拖拽平移；双击图表恢复全览，点右上角 ✕ 关闭。")
 

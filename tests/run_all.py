@@ -58,6 +58,7 @@ SUITES = [
     ("parquet 云端镜像", "tests/selfcheck_parquet_mirror.py"),
     ("九宫格状态历史", "tests/selfcheck_state_history.py"),
     ("持仓九宫格与状态轨迹", "tests/selfcheck_portfolio_grid.py"),
+    ("重复元素ID回归守卫（plotly key 覆盖）", "tests/selfcheck_duplicate_element_id.py"),
     ("实时批量+行业回退", "tests/selfcheck_eastmoney_batch.py"),
     ("部署版本角标+名称归一化兜底", "tests/selfcheck_version_and_normalized_match.py"),
     ("买入持有行业走势+周期翻倍个股", "tests/selfcheck_signal_trends.py"),

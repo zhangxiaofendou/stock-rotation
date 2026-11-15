@@ -340,7 +340,7 @@ def _render_breadth_heatmap():
     if fig is None:
         st.info("该板块暂无分布数据。")
         return
-    st.plotly_chart(fig, width="stretch")
+    st.plotly_chart(fig, width="stretch", key="breadth_heatmap")
     st.caption(
         "读法：颜色越深表示该涨跌幅区间里的股票越多；色带整体向上移动=普涨扩散，"
         "变宽=内部分化，向下移动=回落。涨用红、跌用绿（A 股习惯）。"
@@ -367,10 +367,10 @@ def _render_breadth_trajectory():
                               format_func=lambda x: f"近 {x} 日", key="breadth_traj_window")
     fig = charts.trajectory(code, window)
     if fig:
-        st.plotly_chart(fig, width="stretch")
+        st.plotly_chart(fig, width="stretch", key="breadth_trajectory")
     fig2 = charts.right_tail_chart(code, window)
     if fig2:
-        st.plotly_chart(fig2, width="stretch")
+        st.plotly_chart(fig2, width="stretch", key="breadth_right_tail")
     st.caption(
         "灰色虚线为全市场同口径基准，用来剥离大盘同步波动。"
         "P10 / P90 可点图例展开，看分布宽度（一致性）。"
