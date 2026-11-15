@@ -545,7 +545,7 @@ def test_fill_full_market(tmp: str):
 
 
 def test_seed_package(tmp: str):
-    """种子包随仓库发布：云端启动即释放数据，不依赖联网/后台线程。"""
+    """种子包分卷随仓库发布：每卷 <10MiB，云端启动即释放全量数据。"""
     from pathlib import Path
     from unittest import mock
     import zipfile
@@ -559,8 +559,8 @@ def test_seed_package(tmp: str):
     hist.mkdir(parents=True, exist_ok=True)
     cache.mkdir(parents=True, exist_ok=True)
 
-    # 造 3 只（多于两列，验证生成时只保留 date/close）
-    for code in ("600001", "600002", "600003"):
+    # 造 6 只（多于两列，验证生成时只保留 date/close）
+    for code in ("600001", "600002", "600003", "600004", "600005", "600006"):
         pd.DataFrame({
             "date": [f"2026-01-{i + 1:02d}" for i in range(30)],
             "close": [10.0 + i for i in range(30)],
@@ -573,32 +573,47 @@ def test_seed_package(tmp: str):
     (persist / "stock_names.json").write_text(
         json.dumps({"600001": "翻倍甲"}, ensure_ascii=False), encoding="utf-8")
 
-    zip_path = base / "stock_data.zip"
+    seed_dir = base / "seed"
+    # 故意把分卷阈值压到极小，强制生成多卷，验证分卷逻辑而非偶然 1 卷
     with mock.patch.object(seed, "PARQUET_DIR", parquet), \
-         mock.patch.object(seed, "PERSIST_DIR", persist):
-        built = seed.build_seed_zip(zip_path)
-    check("种子包生成：3 只 + 索引 + 名称表",
-          built["stocks"] == 3 and built["index"] and built["names"] and zip_path.exists(),
-          str({k: v for k, v in built.items() if k != "path"}))
-    with zipfile.ZipFile(zip_path) as z:
-        cols = list(pd.read_parquet(io.BytesIO(
-            z.read("stock_hist/600001.parquet"))).columns)
-    check("种子包只保留 date/close 两列（压到约 15MB）",
-          cols == ["date", "close"], str(cols))
+         mock.patch.object(seed, "PERSIST_DIR", persist), \
+         mock.patch.object(seed, "MAX_PART_BYTES", 700):
+        built = seed.build_seed_zip(seed_dir)
+    parts = built["parts"]
+    check("种子包生成多卷：6 只 + 索引 + 名称表",
+          built["stocks"] == 6 and built["index"] and built["names"] and len(parts) >= 2,
+          f"{len(parts)} 卷 / {built['stocks']} 只")
+    check("每一卷都 < 10 MiB（ModelScope 非 LFS 硬限制）",
+          all(p["bytes"] < 10 * 1024 * 1024 for p in parts),
+          str([round(p["bytes"] / 1024, 1) for p in parts]))
+    check("自定义目录生成不污染真实 SEED_DIR",
+          all((seed_dir / p["name"]).exists() for p in parts), str(seed_dir))
 
-    # 模拟云端：持久卷为空，只有仓库里的 zip
+    # 汇总所有卷，确认 6 只都在、且只保留 date/close 两列
+    all_names, cols = [], []
+    for p in parts:
+        with zipfile.ZipFile(seed_dir / p["name"]) as z:
+            for n in z.namelist():
+                if n.startswith("stock_hist/"):
+                    all_names.append(n)
+                    cols = list(pd.read_parquet(io.BytesIO(z.read(n))).columns)
+    check("多卷合计覆盖全部 6 只个股", len(all_names) == 6, str(all_names))
+    check("种子包只保留 date/close 两列", cols == ["date", "close"], str(cols))
+
+    # 模拟云端：持久卷为空，只有仓库里的分卷
     cloud = base / "cloud"
     c_parquet = cloud / "parquet"
     (c_parquet / "stock_hist").mkdir(parents=True, exist_ok=True)
     (c_parquet / "stock_hist" / "600001.parquet").write_bytes(b"KEEP_ME")
     with mock.patch.object(seed, "PARQUET_DIR", c_parquet), \
          mock.patch.object(seed, "PERSIST_DIR", cloud), \
-         mock.patch.object(seed, "SEED_ZIP", zip_path):
+         mock.patch.object(seed, "SEED_DIR", seed_dir), \
+         mock.patch.object(seed, "SEED_ZIP", seed_dir / "stock_data.zip"):
         r1 = seed.restore_seed_if_needed()
-        check("云端启动从种子包补齐缺失个股 + 索引 + 名称表",
-              r1["status"] == "ok" and r1["restored"] == 2
-              and r1["index"] and r1["names"] and r1["total"] == 3,
-              str(r1))
+        check("云端启动遍历所有分卷补齐个股 + 索引 + 名称表",
+              r1["status"] == "ok" and r1["parts"] == len(parts)
+              and r1["restored"] == 5 and r1["index"] and r1["names"]
+              and r1["total"] == 6, str(r1))
         check("种子包绝不覆盖云端已有文件",
               (c_parquet / "stock_hist" / "600001.parquet").read_bytes() == b"KEEP_ME", "")
         check("周期索引与名称表已释放到正确位置",

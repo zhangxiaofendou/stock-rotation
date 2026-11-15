@@ -1,33 +1,34 @@
 """个股日线「种子包」：随仓库发布，云端启动即拥有全市场数据。
 
-背景（2026-11-08）
-------------------
+背景（2026-11-08 / 修于 11-15）
+------------------------------
 云端持久卷与本地不互通：``parquet_mirror`` 的 ``MIRROR_SUBDIRS`` 只有
 ``index_hist / indicators/rs / indicators/trend``，**不含 stock_hist / cache**。
-所以每次重部署，云端都要从零抓 5659 只个股日线。而后台抓取是 daemon 线程，
-会被重建杀掉、又受云端网络限制（沙盒里 AkShare 都装不上），连续修了三个卡点
-仍无法保证「用户打开页面时数据一定在」。
+后台抓取是 daemon 线程，会被重建杀掉、又受云端网络限制，连修三个卡点仍无法
+保证「用户打开页面时数据一定在」。所以改成把数据随代码仓库发布。
 
-解法：把本地已抓好的个股日线**精简**成一个 zip 随代码仓库发布
-（只保留 ``date / close`` 两列、每只末 250 根，约 15MB；页面与周期索引都只用这两列）。
-Studio 启动时若持久卷里个股不足，就从 zip 释放，**不依赖云端联网、不依赖后台线程**。
-之后每日管线增量更新保持数据新鲜。
+**为什么必须分卷（2026-11-15 关键修复）**：ModelScope 创空间仓库有硬限制
+``COMMIT_POLICY_CAPACITY_REJECTED`` —— 非 LFS 文件 > 10 MiB 一律拒绝推送。
+部署仓沿用了 HF Spaces 模板的 ``.gitattributes``（``*.zip filter=lfs``），
+导致 16MB 单包变成 133 字节 LFS 指针；Studio 重启 checkout 时 LFS 对象拉不到
+会启动失败（``starting studio failed``），页面也拿不到真数据。
+现改为**自动分卷，每卷 < 8 MiB，全部作为普通 git blob**，并显式取消 zip 的
+LFS 过滤（见主仓/部署仓 ``.gitattributes``）。不依赖 LFS、不触发容量策略。
 
 设计约束
 --------
 * **绝不覆盖**已有文件：云端可能已抓到更新数据，只补缺口。
 * **幂等**：数量达标且索引/名称都在时直接返回，一次会话重复调用无副作用。
 * **绝不阻断页面**：整段 try/except 包住，异常只记日志。
-* zip 用 ``.zip`` 后缀（``mirror.py`` 的 ``EXCLUDE_EXT`` 排除 ``.parquet``，
-  但 zip 不在其中，能随镜像同步）。
+* 每只股票只留 ``date / close`` 两列 + 末 250 根（页面、周期索引、增量判断
+  都只用这两列），parquet 用 snappy（兼容性最好，云端 pyarrow 任何版本都能读）。
 
-命令行：``python -m data.seed_stock_data --build`` 重新生成种子包。
+命令行：``python -m data.seed_stock_data --build`` / ``--check``
 """
 from __future__ import annotations
 
 import io
 import json
-import os
 import zipfile
 from pathlib import Path
 
@@ -37,73 +38,131 @@ from config.settings import PARQUET_DIR, PERSIST_DIR
 logger = get_logger(__name__)
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-SEED_ZIP = PROJECT_ROOT / "data" / "seed" / "stock_data.zip"
+SEED_DIR = PROJECT_ROOT / "data" / "seed"
+SEED_PARTS_GLOB = "stock_data_part*.zip"
+SEED_ZIP = SEED_DIR / "stock_data.zip"       # 旧单文件，仅兼容读取（已不再生成）
 
-# 页面 _load_stock_close_series / 索引 build_cycle_index / 增量判断
-# 全部只读这两列；OHLCV 其它列对榜单无用途，精简可把 152MB 压到约 15MB。
+# ModelScope 限制非 LFS 单文件 <= 10 MiB；留足余量按 8 MiB 切卷。
+MAX_PART_BYTES = 8 * 1024 * 1024
 KEEP_COLUMNS = ["date", "close"]
 KEEP_BARS = 250
 MIN_STOCKS = 3000           # 与 app.FULL_MARKET_MIN_STOCKS 保持一致
 
-# zip 内路径 → 解压后的目标（相对 PERSIST_DIR）
 _ZIP_STOCK_PREFIX = "stock_hist/"
 _ZIP_INDEX = "stock_cycles.parquet"
 _ZIP_NAMES = "stock_names.json"
 
 
-def build_seed_zip(dest: Path = None) -> dict:
-    """扫描本地个股缓存，生成精简种子包。返回统计字典。"""
+def _part_path(idx: int, base_dir: Path = None) -> Path:
+    return (Path(base_dir) if base_dir else SEED_DIR) / f"stock_data_part{idx:02d}.zip"
+
+
+def _iter_seed_parts():
+    """按序号返回所有分卷；兼容仓库里残留的旧单文件。"""
+    parts = sorted(SEED_DIR.glob(SEED_PARTS_GLOB)) if SEED_DIR.is_dir() else []
+    if not parts and SEED_ZIP.exists():
+        parts = [SEED_ZIP]
+    return parts
+
+
+def build_seed_zip(dest_dir: Path = None) -> dict:
+    """扫描本地个股缓存，生成分卷种子包。返回统计字典。
+
+    索引与名称表放在第一卷；每卷超过 ``MAX_PART_BYTES`` 自动开新卷。
+    生成前会清掉旧的分卷与旧单文件，避免残留大文件被 git 推送。
+    """
     import pandas as pd
 
-    dest = Path(dest) if dest else SEED_ZIP
-    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest_dir = Path(dest_dir) if dest_dir else SEED_DIR
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    # 清理旧分卷/旧单文件；某些沙箱禁止 unlink（回收站不可用），
+    # 清理失败不应中断生成——残留文件由部署侧 git rm 处理即可。
+    for old in list(dest_dir.glob(SEED_PARTS_GLOB)) + [dest_dir / SEED_ZIP.name]:
+        if old.exists():
+            try:
+                old.unlink()
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"旧种子包清理失败（不影响生成）: {old.name}: {e}")
+
     src_dir = Path(PARQUET_DIR) / "stock_hist"
     files = sorted(src_dir.glob("*.parquet")) if src_dir.is_dir() else []
-    stats = {"stocks": 0, "index": False, "names": False, "bytes": 0, "path": str(dest)}
+    idx_file = Path(PARQUET_DIR) / "cache" / "stock_cycles.parquet"
+    names_file = Path(PERSIST_DIR) / _ZIP_NAMES
+    stats = {"stocks": 0, "index": False, "names": False,
+             "parts": [], "bytes": 0, "dir": str(dest_dir)}
 
-    with zipfile.ZipFile(dest, "w", compression=zipfile.ZIP_DEFLATED,
-                         compresslevel=6) as z:
-        for f in files:
-            try:
-                df = pd.read_parquet(f, columns=KEEP_COLUMNS)
-                if df.empty:
-                    continue
-                buf = io.BytesIO()
-                df.tail(KEEP_BARS).to_parquet(buf, index=False, compression="snappy")
-                z.writestr(_ZIP_STOCK_PREFIX + f.name, buf.getvalue())
-                stats["stocks"] += 1
-            except Exception as e:  # noqa: BLE001
-                logger.warning(f"种子包跳过 {f.name}: {e}")
+    part_idx, buf, zf, in_part = 1, io.BytesIO(), None, 0
 
-        idx = Path(PARQUET_DIR) / "cache" / "stock_cycles.parquet"
-        if idx.exists():
-            z.write(idx, _ZIP_INDEX)
-            stats["index"] = True
+    def _open():
+        z = zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6)
+        if part_idx == 1:                       # 元数据只放第一卷
+            if idx_file.exists():
+                z.write(idx_file, _ZIP_INDEX)
+                stats["index"] = True
+            if names_file.exists():
+                z.write(names_file, _ZIP_NAMES)
+                stats["names"] = True
+        return z
 
-        names = Path(PERSIST_DIR) / _ZIP_NAMES
-        if names.exists():
-            z.write(names, _ZIP_NAMES)
-            stats["names"] = True
+    def _flush():
+        """把当前卷落盘；空卷（无任何条目）直接丢弃。"""
+        nonlocal zf, buf, part_idx, in_part
+        zf.close()
+        if in_part > 0 or part_idx == 1 and (stats["index"] or stats["names"]):
+            out = _part_path(part_idx, dest_dir)
+            out.write_bytes(buf.getvalue())
+            stats["parts"].append({"name": out.name, "bytes": out.stat().st_size})
+            part_idx += 1
+        buf = io.BytesIO()
+        in_part = 0
+        zf = _open()
 
-    stats["bytes"] = dest.stat().st_size
-    logger.info(f"个股种子包生成完成：{stats['stocks']} 只 / 索引 {stats['index']} / "
-                f"名称 {stats['names']} / {stats['bytes'] / 1024 / 1024:.1f} MB")
+    zf = _open()
+    for f in files:
+        try:
+            df = pd.read_parquet(f, columns=KEEP_COLUMNS)
+            if df.empty:
+                continue
+            b = io.BytesIO()
+            df.tail(KEEP_BARS).to_parquet(b, index=False, compression="snappy")
+            zf.writestr(_ZIP_STOCK_PREFIX + f.name, b.getvalue())
+            stats["stocks"] += 1
+            in_part += 1          # 每只股票都算一个条目，真实计数避免空卷
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"种子包跳过 {f.name}: {e}")
+            continue
+
+        if buf.tell() >= MAX_PART_BYTES:
+            _flush()
+
+    # 收尾：只有本卷确实写过股票才落盘；纯元数据空卷不生成
+    zf.close()
+    if in_part > 0:
+        out = _part_path(part_idx, dest_dir)
+        out.write_bytes(buf.getvalue())
+        stats["parts"].append({"name": out.name, "bytes": out.stat().st_size})
+
+    stats["bytes"] = sum(p["bytes"] for p in stats["parts"])
+    if any(p["bytes"] > 10 * 1024 * 1024 for p in stats["parts"]):
+        logger.warning("种子包存在超过 10 MiB 的分卷，ModelScope 会拒绝推送")
+    logger.info(f"个股种子包生成完成：{stats['stocks']} 只 / {len(stats['parts'])} 卷 / "
+                f"{stats['bytes'] / 1024 / 1024:.1f} MB / 索引 {stats['index']} / 名称 {stats['names']}")
     return stats
 
 
 def restore_seed_if_needed(force: bool = False) -> dict:
-    """云端启动时调用：个股缓存不足则从种子包释放，只补缺口、绝不覆盖。
+    """云端启动时调用：个股缓存不足则从所有分卷释放，只补缺口、绝不覆盖。
 
-    返回 ``{"status", "restored", "index", "names", "total"}``：
+    返回 ``{"status", "restored", "index", "names", "total", "parts"}``：
       - ``status="skip"``  已有数据足够，无需释放
       - ``status="ok"``    已释放（或部分释放）
       - ``status="no_seed"`` 仓库里没有种子包（本地开发正常情况）
     """
     result = {"status": "skip", "restored": 0, "index": False,
-              "names": False, "total": 0}
+              "names": False, "total": 0, "parts": 0}
     try:
-        zip_path = SEED_ZIP
-        if not zip_path.exists():
+        parts = _iter_seed_parts()
+        if not parts:
             result["status"] = "no_seed"
             return result
 
@@ -119,33 +178,34 @@ def restore_seed_if_needed(force: bool = False) -> dict:
             result["total"] = existing
             return result
 
-        with zipfile.ZipFile(zip_path, "r") as z:
-            for info in z.infolist():
-                name = info.filename
-                if name.startswith(_ZIP_STOCK_PREFIX) and name.endswith(".parquet"):
-                    if not need_stocks:
-                        continue
-                    target = stock_dir / name[len(_ZIP_STOCK_PREFIX):]
-                    if target.exists():        # 绝不覆盖云端已有的（可能更新）
-                        continue
-                    target.write_bytes(z.read(name))
-                    result["restored"] += 1
-                elif name == _ZIP_INDEX and need_index and not idx_path.exists():
-                    idx_path.parent.mkdir(parents=True, exist_ok=True)
-                    idx_path.write_bytes(z.read(name))
-                    result["index"] = True
-                elif name == _ZIP_NAMES and need_names and not names_path.exists():
-                    names_path.parent.mkdir(parents=True, exist_ok=True)
-                    names_path.write_bytes(z.read(name))
-                    result["names"] = True
+        for part in parts:
+            with zipfile.ZipFile(part, "r") as z:
+                for info in z.infolist():
+                    name = info.filename
+                    if name.startswith(_ZIP_STOCK_PREFIX) and name.endswith(".parquet"):
+                        if not need_stocks:
+                            continue
+                        target = stock_dir / name[len(_ZIP_STOCK_PREFIX):]
+                        if target.exists():     # 绝不覆盖云端已有的（可能更新）
+                            continue
+                        target.write_bytes(z.read(name))
+                        result["restored"] += 1
+                    elif name == _ZIP_INDEX and need_index and not idx_path.exists():
+                        idx_path.parent.mkdir(parents=True, exist_ok=True)
+                        idx_path.write_bytes(z.read(name))
+                        result["index"] = True
+                    elif name == _ZIP_NAMES and need_names and not names_path.exists():
+                        names_path.parent.mkdir(parents=True, exist_ok=True)
+                        names_path.write_bytes(z.read(name))
+                        result["names"] = True
+            result["parts"] += 1
 
         result["total"] = sum(1 for _ in stock_dir.glob("*.parquet"))
-        # 幂等：缺口已全部补齐时（existing < MIN_STOCKS 但 zip 里没有缺失文件，
-        # 例如测试环境/部分数据源不可得）返回 skip，避免每次启动都记一次 "ok"。
+        # 幂等：本轮没有实际释放任何东西就返回 skip
         if result["restored"] or result["index"] or result["names"]:
             result["status"] = "ok"
-            logger.info(f"个股种子包已释放：新增 {result['restored']} 只 / 索引 {result['index']} "
-                        f"/ 名称 {result['names']} / 现有 {result['total']} 只")
+            logger.info(f"个股种子包已释放：{result['parts']} 卷 / 新增 {result['restored']} 只 / "
+                        f"索引 {result['index']} / 名称 {result['names']} / 现有 {result['total']} 只")
         else:
             result["status"] = "skip"
     except Exception as e:  # noqa: BLE001
@@ -156,24 +216,30 @@ def restore_seed_if_needed(force: bool = False) -> dict:
 
 def main():
     import argparse
-    ap = argparse.ArgumentParser(description="生成/检查个股日线种子包")
-    ap.add_argument("--build", action="store_true", help="重新生成种子包")
-    ap.add_argument("--check", action="store_true", help="检查种子包内容")
+    ap = argparse.ArgumentParser(description="生成/检查个股日线种子包（分卷）")
+    ap.add_argument("--build", action="store_true", help="重新生成种子包分卷")
+    ap.add_argument("--check", action="store_true", help="检查种子包分卷内容")
     args = ap.parse_args()
 
     if args.build:
         print(json.dumps(build_seed_zip(), ensure_ascii=False, indent=2))
     elif args.check:
-        if not SEED_ZIP.exists():
+        parts = _iter_seed_parts()
+        if not parts:
             print("种子包不存在")
             return
-        with zipfile.ZipFile(SEED_ZIP) as z:
-            names = z.namelist()
-        stocks = [n for n in names if n.startswith(_ZIP_STOCK_PREFIX)]
+        total_stocks = 0
+        has_idx = has_names = False
+        for p in parts:
+            with zipfile.ZipFile(p) as z:
+                names = z.namelist()
+            total_stocks += sum(1 for n in names if n.startswith(_ZIP_STOCK_PREFIX))
+            has_idx = has_idx or _ZIP_INDEX in names
+            has_names = has_names or _ZIP_NAMES in names
         print(json.dumps({
-            "path": str(SEED_ZIP), "bytes": SEED_ZIP.stat().st_size,
-            "stocks": len(stocks), "index": _ZIP_INDEX in names,
-            "names": _ZIP_NAMES in names,
+            "parts": [{"name": p.name, "bytes": p.stat().st_size} for p in parts],
+            "stocks": total_stocks, "index": has_idx, "names": has_names,
+            "all_under_10MiB": all(p.stat().st_size <= 10 * 1024 * 1024 for p in parts),
         }, ensure_ascii=False, indent=2))
     else:
         print(json.dumps(restore_seed_if_needed(), ensure_ascii=False, indent=2))
