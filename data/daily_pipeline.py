@@ -621,21 +621,46 @@ def main():
                 )
 
             logger.info(f"========== 每日全量更新管线 {today}（目标：{target} 收盘）==========")
-            # 1. 板块行情（含快照失效）—— 联网步骤，失败自动重试
-            run_with_retry("data.daily_update", tries=2, backoff=300)
-            steps.append("板块行情: ok")
+            # 1. 板块行情（含快照失效）—— 联网步骤，失败自动重试（如实上报 returncode）
+            try:
+                rc = run_with_retry("data.daily_update", tries=2, backoff=300)
+                steps.append("板块行情: ok" if rc == 0 else f"板块行情: 失败(rc={rc})")
+            except Exception as e:  # noqa: BLE001
+                steps.append(f"板块行情: 跳过({e})")
             # 2. 基准指数（RS 强依赖，必须同步）
-            update_benchmarks()
-            steps.append("基准指数: ok")
-            # 3. RS 指标 + 横截面排名
-            run_module("indicators.calc_all")
+            # 独立容错 + 重试（2026-11-15）：原先第 2 步抛异常会中断整条管线，其后的
+            # RS/趋势计算从未执行——云端指标数据曾因此停在 11-06（而板块行情已更新
+            # 到 11-13），页面「状态日期」陈旧却无人察觉。容器网络对基准接口不稳是
+            # 高频故障点，故给 2 次重试；仍失败也只跳过本步，后续步骤照跑（用旧基准）。
+            try:
+                bm_ok = False
+                for attempt in range(2):
+                    try:
+                        update_benchmarks()
+                        bm_ok = True
+                        break
+                    except Exception as e:  # noqa: BLE001
+                        logger.warning("基准指数更新失败（第 %d 次）：%s", attempt + 1, e)
+                        if attempt == 0:
+                            time.sleep(60)
+                steps.append("基准指数: ok" if bm_ok else "基准指数: 失败(重试2次仍失败)")
+            except Exception as e:  # noqa: BLE001
+                steps.append(f"基准指数: 跳过({e})")
+            # 3. RS 指标 + 横截面排名（rc≠0 如实记失败，不谎报 ok）
+            try:
+                rc = run_module("indicators.calc_all")
+                steps.append("RS/横截面: ok" if rc == 0 else f"RS/横截面: 失败(rc={rc})")
+            except Exception as e:  # noqa: BLE001
+                steps.append(f"RS/横截面: 跳过({e})")
             _record_parquet_freshness("indicators/rs", os.path.join(str(PARQUET_DIR), "indicators", "rs"))
             _record_parquet_freshness("indicators/crowding", os.path.join(str(PARQUET_DIR), "indicators", "crowding"))
-            steps.append("RS/横截面: ok")
             # 4. 绝对价格趋势落盘（state_machine / scoring 读取）
-            recompute_trends()
+            try:
+                recompute_trends()
+                steps.append("价格趋势: ok")
+            except Exception as e:  # noqa: BLE001
+                steps.append(f"价格趋势: 跳过({e})")
             _record_parquet_freshness("indicators/trend", TREND_DIR)
-            steps.append("价格趋势: ok")
             # 4.5 确认因子落盘（资金流 + 分化度），无网络/无数据则优雅跳过
             try:
                 enrich_confirmation_factors(target)
