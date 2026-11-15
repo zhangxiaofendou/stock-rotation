@@ -172,7 +172,16 @@ def restore_seed_if_needed(force: bool = False) -> dict:
         idx_path = Path(PARQUET_DIR) / "cache" / "stock_cycles.parquet"
         names_path = Path(PERSIST_DIR) / _ZIP_NAMES
         need_stocks = force or existing < MIN_STOCKS
-        need_index = force or not idx_path.exists()
+        # 2026-11-15 根因修复：云端持久卷可能残留「只含部分股票」的旧周期索引
+        # （11-11 前云端自己抓的），个股补齐后旧索引不刷新 → 页面「已扫描 0/40」。
+        # 索引缺失**或明显过时**（行数远小于缓存文件数）时，用种子包里的
+        # 全量索引覆盖——它与本轮恢复的个股集合同源，必然不差于云端旧索引。
+        from data.build_stock_hist import cycle_index_stale
+        # 索引缺失，或「索引行数远少于个股文件数（云端残留旧索引）」都需覆盖——
+        # 否则云端恢复大量新股后页面仍扫到旧索引里的 0/N（2026-11-15 修）。
+        # 显式传持久卷路径：cycle_index_stale 默认读模块常量，测试/云端会读错目录。
+        need_index = force or not idx_path.exists() \
+            or cycle_index_stale(idx_path, stock_dir)
         need_names = force or not names_path.exists()
         if not (need_stocks or need_index or need_names):
             result["total"] = existing
@@ -190,10 +199,12 @@ def restore_seed_if_needed(force: bool = False) -> dict:
                             continue
                         target.write_bytes(z.read(name))
                         result["restored"] += 1
-                    elif name == _ZIP_INDEX and need_index and not idx_path.exists():
+                    elif name == _ZIP_INDEX and need_index:
+                        # 过时/缺失的索引直接用种子包全量索引覆盖（need_index 已含 stale 判定）
                         idx_path.parent.mkdir(parents=True, exist_ok=True)
                         idx_path.write_bytes(z.read(name))
                         result["index"] = True
+                        need_index = False    # 覆盖一次即可，避免跨卷重复写
                     elif name == _ZIP_NAMES and need_names and not names_path.exists():
                         names_path.parent.mkdir(parents=True, exist_ok=True)
                         names_path.write_bytes(z.read(name))

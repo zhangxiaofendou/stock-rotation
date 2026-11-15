@@ -686,10 +686,10 @@ def main():
         # 10. 个股日线（「上一轮上涨周期」榜单用）：一次后台任务循环补到覆盖达标。
         # 覆盖已足时仍只跑一轮增量；覆盖不足时循环，避免「用户关页面就停在半路」。
         try:
-            from data.build_stock_hist import fill_full_market, build_cycle_index, CYCLE_INDEX_PATH
+            from data.build_stock_hist import fill_full_market, build_cycle_index, cycle_index_stale
             st_stats = fill_full_market()
-            # 索引缺失（例如首次抓完但写索引失败）时补建，页面永远不用逐只算 ZigZag
-            if not os.path.exists(str(CYCLE_INDEX_PATH)):
+            # 索引缺失或明显落后于缓存（如云端残留旧索引）时重建，页面永远不用逐只算 ZigZag
+            if cycle_index_stale():
                 build_cycle_index()
             _rounds = int(st_stats.get("rounds", 1))
             _note = ("已补齐" if st_stats.get("done")

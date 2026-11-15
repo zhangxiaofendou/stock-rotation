@@ -102,6 +102,9 @@ def offline_sector_components(sector_codes) -> dict:
          （低置信桥接会把别的行业股票混进来，已设闸门）
 
     单路只覆盖 65/90，三路合并可达 80/90，别名补齐后 90/90。
+
+    2026-11-15 用户要求：**只保留 A 股**——沪 B(900xxx)/深 B(200xxx)/北交所
+    及三板（43/83/87/92 开头）等全部过滤，榜单口径统一为沪深 A 股。
     """
     want = {str(c) for c in sector_codes}
     out = {c: set() for c in want}
@@ -146,7 +149,21 @@ def offline_sector_components(sector_codes) -> dict:
             if l2 and conf >= 0.8:
                 out[c881].update(l2index.get(str(l2), []))
 
-    return {c: sorted(v) for c, v in out.items()}
+    # 沪深 A 股白名单前缀（2026-11-15 用户要求：B 股/北交所/三板一律不要）
+    return {c: sorted(v for v in codes if _is_a_share(v))
+            for c, codes in out.items()}
+
+
+# 沪 A 主板/科创 60xxxx；深 A 主板 000/001/002/003；创业板 300/301/302。
+# 沪 B 900xxx、深 B 200xxx、北交所 43/83/87/92、三板 400/420 等一律排除。
+A_SHARE_PREFIXES = ("600", "601", "603", "605", "688", "689",
+                    "000", "001", "002", "003", "300", "301", "302")
+
+
+def _is_a_share(code: str) -> bool:
+    """判断是否沪深 A 股代码（6 位数字 + 白名单前缀）。"""
+    c = str(code).strip()
+    return len(c) == 6 and c.isdigit() and c[:3] in A_SHARE_PREFIXES
 
 
 def full_market_universe() -> list:
@@ -299,6 +316,34 @@ def build_cycle_index() -> dict:
         return {"rows": 0, "files": len(files), "ok": False}
     logger.info(f"周期索引已落盘：{len(rows)}/{len(files)} 只 → {CYCLE_INDEX_PATH}")
     return {"rows": len(rows), "files": len(files), "ok": True}
+
+
+def cycle_index_stale(idx_path=None, stock_dir=None) -> bool:
+    """判断周期索引是否需要（重新）生成。
+
+    触发条件：
+      * 索引文件不存在；或
+      * 索引行数远少于个股缓存文件数（<90%）——典型场景是云端重启时种子包补齐了
+        大量新股，但持久卷里残留一份旧索引（只含早期抓到的股票），导致页面扫描
+        「已扫描 0/N」。此时旧索引已过期，必须重建/覆盖。
+
+    默认读取全局 ``CYCLE_INDEX_PATH`` / 缓存目录；也可传入具体路径
+    （``restore_seed_if_needed`` 在镜像目录里调用时使用）。
+    """
+    idx_p = CYCLE_INDEX_PATH if idx_path is None else idx_path
+    if not idx_p.exists():
+        return True
+    try:
+        if stock_dir is not None:
+            files = sum(1 for _ in stock_dir.glob("*.parquet"))
+        else:
+            files = _cached_stock_count()
+        if files <= 0:
+            return True
+        idx_rows = len(pd.read_parquet(str(idx_p)))
+        return idx_rows < files * 0.9
+    except Exception:  # noqa: BLE001
+        return True
 
 
 def _update_names(codes, workers: int = 4):
@@ -495,8 +540,8 @@ def fill_full_market(min_stocks: int = 3000, max_rounds: int = 8,
         stats["failed"] += int(r.get("failed", 0))
         stats["skipped"] += int(r.get("skipped", 0))
 
-    # 日常：覆盖已足 → 只跑一轮增量，保持原有行为（不重复抓 5600 只）
-    if stats["cached"] >= min_stocks and CYCLE_INDEX_PATH.exists():
+    # 日常：覆盖已足且索引不过时 → 只跑一轮增量，保持原有行为（不重复抓 5600 只）
+    if stats["cached"] >= min_stocks and not cycle_index_stale():
         _accum(enrich_stock_hist())
         stats["rounds"] = 1
         stats["cached"] = _cached_stock_count()
@@ -514,12 +559,12 @@ def fill_full_market(min_stocks: int = 3000, max_rounds: int = 8,
         stats["rounds"] += 1
         _accum(r)
         stats["cached"] = _cached_stock_count()
-        if not CYCLE_INDEX_PATH.exists():
+        if cycle_index_stale():
             try:
                 build_cycle_index()
             except Exception as e:  # noqa: BLE001
                 logger.warning(f"补建周期索引失败（不影响抓取）: {e}")
-        if stats["cached"] >= min_stocks and CYCLE_INDEX_PATH.exists():
+        if stats["cached"] >= min_stocks and not cycle_index_stale():
             stats["done"] = True
             stats["reason"] = "全市场覆盖达标且索引已生成"
             break

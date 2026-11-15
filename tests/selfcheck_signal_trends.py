@@ -91,6 +91,24 @@ def test_build_stock_hist():
     check("合并映射补齐了原先缺的「纺织制造」", len(m.get("881135", [])) > 0,
           f"{len(m.get('881135', []))} 只")
 
+    from data.build_stock_hist import _is_a_share, A_SHARE_PREFIXES
+    all_codes = [c for v in m.values() for c in v]
+    check("成分股只保留沪深 A 股（B股/北交所/三板过滤）",
+          all(_is_a_share(c) for c in all_codes) and len(all_codes) > 0,
+          f"{len(all_codes)} 只，非A股 {sum(1 for c in all_codes if not _is_a_share(c))} 只")
+    check("B股/北交所代码确实被过滤（900/200/43/83/87/92 开头）",
+          not any(str(c).startswith(("900", "200", "43", "83", "87", "92"))
+                  for c in all_codes), "")
+    check("_is_a_share 白名单判定", _is_a_share("600001") and _is_a_share("300750")
+          and not _is_a_share("900901") and not _is_a_share("200596")
+          and not _is_a_share("832000") and not _is_a_share("abc"), "")
+    # 2026-11-15：成分股只保留沪深 A 股（排除沪B 900/深B 200/北交所 43/83/87/92 等）
+    _A_PREFIX = ("600", "601", "603", "605", "688", "689",
+                 "000", "001", "002", "003", "300", "301", "302")
+    _bad = [c for vals in m.values() for c in vals
+            if not (len(c) == 6 and c.isdigit() and c[:3] in _A_PREFIX)]
+    check("离线映射只返回沪深 A 股（无 B 股/北交所）", not _bad, f"非A股: {_bad[:5]}")
+
     all_u = _load_json("em_industry_universe.json")
     full_map = offline_sector_components(list(all_u.keys()))
     covered = sum(1 for v in full_map.values() if v)
@@ -131,11 +149,12 @@ def _make_fixture(tmp: str):
             os.path.join(hist, f"{code}.parquet"), index=False)
 
     for code, g in [("600001", 2.5), ("600002", 1.8), ("600003", 1.2),
-                    ("600004", 0.6), ("600005", 0.4)]:
+                    ("600004", 0.85), ("600005", 0.6), ("600006", 0.4)]:
         make(code, g)
     with open(os.path.join(tmp, "stock_names.json"), "w", encoding="utf-8") as f:
         json.dump({"600001": "翻倍甲", "600002": "翻倍乙", "600003": "翻倍丙",
-                   "600004": "半倍丁", "600005": "小涨戊"}, f, ensure_ascii=False)
+                   "600004": "强势己", "600005": "半倍丁", "600006": "小涨戊"},
+                  f, ensure_ascii=False)
 
 
 def _stub_streamlit():
@@ -235,7 +254,7 @@ def test_render(tmp: str):
     ])
 
     # 让所有行业的成分股都指向 fixture 里的 5 只，验证「每个行业各自前5只」
-    fixture_codes = ["600001", "600002", "600003", "600004", "600005"]
+    fixture_codes = ["600001", "600002", "600003", "600004", "600005", "600006"]
     rot.offline_sector_components = lambda codes: {str(c): list(fixture_codes) for c in codes}
 
     rows = rot._signal_sector_rows(state_df)
@@ -290,20 +309,22 @@ def test_render(tmp: str):
           sum(1 for _, col in fig_cols if col is not None and col >= 1) >= 3,
           f"右列图数 {sum(1 for _, col in fig_cols if col is not None and col >= 1)}")
 
-    check("每个行业只列 >100% 的三只，60%/40% 被排除",
-          all(k in text for k in ("翻倍甲", "翻倍乙", "翻倍丙"))
+    check("翻倍 3 只 + 不足5只放宽纳入 85% 的强势己，60%/40% 仍排除",
+          all(k in text for k in ("翻倍甲", "翻倍乙", "翻倍丙", "强势己", "80%+ 放宽"))
           and "半倍丁" not in text and "小涨戊" not in text, "")
+    check("卡片标题标注放宽数量",
+          any("放宽 1 只（80%+）" in l for l in labels), str(labels[:1]))
     check("个股图 + 行业图都画出来了（>=6 张）", len(figs) >= 6, f"{len(figs)} 张")
 
     cycles, cov = rot._scan_all_cycles()
     check("全市场周期扫描返回代码→周期映射",
-          len(cycles) == 5 and cycles["600001"]["gain"] > 2.0, str(list(cycles)))
+          len(cycles) == 6 and cycles["600001"]["gain"] > 2.0, str(list(cycles)))
     g, cov = rot._scan_cycle_gainers()
     check("扫描结果按涨幅降序",
           [round(float(x["gain"]), 2) for x in g] == [2.5, 1.8, 1.2],
           str([round(float(x["gain"]), 2) for x in g]))
     check("覆盖统计包含文件数与截至日",
-          cov["files"] == 5 and bool(cov["latest"]), str(cov))
+          cov["files"] == 6 and bool(cov["latest"]), str(cov))
 
 
 def test_empty_cache(tmp: str):
@@ -481,14 +502,14 @@ def test_cycle_index(tmp: str):
     with mock.patch.object(bsh, "CYCLE_INDEX_PATH", Path(idx)), \
          mock.patch.object(bsh, "PARQUET_DIR", Path(os.path.join(tmp, "parquet"))):
         res = bsh.build_cycle_index()
-    check("周期索引落盘成功", bool(res.get("ok")) and res.get("rows") == 5,
+    check("周期索引落盘成功", bool(res.get("ok")) and res.get("rows") == 6,
           str(res))
     check("索引文件存在", os.path.exists(idx), "")
 
     cycles, cov = rot._scan_all_cycles()
     check("页面从索引读取（index=True）", cov.get("index") is True, str(cov))
     check("索引里 5 只周期涨幅正确",
-          len(cycles) == 5 and abs(cycles["600001"]["gain"] - 2.5) < 0.01,
+          len(cycles) == 6 and abs(cycles["600001"]["gain"] - 2.5) < 0.01,
           str({k: round(v["gain"], 2) for k, v in cycles.items()}))
     check("覆盖统计带数据截至日", bool(cov.get("latest")), str(cov))
 
@@ -500,7 +521,9 @@ def test_fill_full_market(tmp: str):
     import data.build_stock_hist as bsh
 
     idx = Path(tmp) / "cycle_index_ok.parquet"
-    idx.write_text("ok", encoding="utf-8")
+    # 真实 parquet（行数 >= 缓存文件数 × 0.9），否则 cycle_index_stale() 读坏文件会判为过期
+    import pandas as pd
+    pd.DataFrame({"code": [f"{i:06d}" for i in range(5000)]}).to_parquet(str(idx))
 
     def _run(seq, oks, max_rounds=5):
         state = {"i": 0, "enrich": 0}
@@ -567,8 +590,9 @@ def test_seed_package(tmp: str):
             "open": [10.0 + i for i in range(30)],
             "volume": [100] * 30,
         }).to_parquet(hist / f"{code}.parquet", index=False)
-    pd.DataFrame({"code": ["600001"], "gain": [2.5],
-                  "latest_date": ["2026-01-30"]}).to_parquet(
+    pd.DataFrame({"code": [f"60000{i}" for i in range(1, 7)],
+                  "gain": [2.5, 1.8, 1.2, 0.85, 0.6, 0.4],
+                  "latest_date": ["2026-01-30"] * 6}).to_parquet(
         cache / "stock_cycles.parquet", index=False)
     (persist / "stock_names.json").write_text(
         json.dumps({"600001": "翻倍甲"}, ensure_ascii=False), encoding="utf-8")
@@ -605,6 +629,10 @@ def test_seed_package(tmp: str):
     c_parquet = cloud / "parquet"
     (c_parquet / "stock_hist").mkdir(parents=True, exist_ok=True)
     (c_parquet / "stock_hist" / "600001.parquet").write_bytes(b"KEEP_ME")
+    # 模拟云端残留的过时旧索引（0 行，远小于缓存文件数）→ 必须被种子包索引覆盖
+    (c_parquet / "cache").mkdir(parents=True, exist_ok=True)
+    pd.DataFrame({"code": pd.Series(dtype=str)}).to_parquet(
+        c_parquet / "cache" / "stock_cycles.parquet", index=False)
     with mock.patch.object(seed, "PARQUET_DIR", c_parquet), \
          mock.patch.object(seed, "PERSIST_DIR", cloud), \
          mock.patch.object(seed, "SEED_DIR", seed_dir), \
@@ -619,6 +647,9 @@ def test_seed_package(tmp: str):
         check("周期索引与名称表已释放到正确位置",
               (c_parquet / "cache" / "stock_cycles.parquet").exists()
               and (cloud / "stock_names.json").exists(), "")
+        _idx_rows = len(pd.read_parquet(c_parquet / "cache" / "stock_cycles.parquet"))
+        check("过时旧索引被种子包全量索引覆盖（修复「已扫描 0/40」）",
+              _idx_rows == 6, f"索引 {_idx_rows} 行")
         r2 = seed.restore_seed_if_needed()
         check("再次调用幂等（skip，无重复写盘）",
               r2["status"] == "skip" and r2["restored"] == 0, str(r2))

@@ -238,7 +238,8 @@ BUY_SIGNAL_STATES = ("⑥弱转强", "⑨底背离")
 HOLD_SIGNAL_STATES = ("②稳健上行",)
 SIGNAL_CHART_STATES = HOLD_SIGNAL_STATES + BUY_SIGNAL_STATES   # 持有在前，买入在后
 SIGNAL_CHART_MAX_SECTORS = 40      # 平铺上限（正常约 30 个：确认版 + 仅原始版）
-STOCK_CYCLE_MIN_GAIN = 1.0         # 「涨幅超过 100%」= 区间涨幅 >= 100%
+STOCK_CYCLE_MIN_GAIN = 1.0
+STOCK_CYCLE_RELAX_GAIN = 0.8       # 翻倍股不足 5 只时，放宽到「涨幅 >= 80%」补足
 STOCK_CYCLE_TOP_N = 5
 TREND_WINDOW_DAYS = 60             # 小图窗口（近 60 个交易日收盘）
 
@@ -490,10 +491,22 @@ def _render_signal_trends(state_df: pd.DataFrame):
     mapping = offline_sector_components([s["code"] for s in sectors])
     for i, sec in enumerate(sectors):
         comps = mapping.get(sec["code"], [])
+        # 先按「上一轮上涨周期涨幅 > 100%」（翻倍股）筛选
         hits = [(c, cycles[c]) for c in comps
                 if c in cycles and float(cycles[c]["gain"]) >= STOCK_CYCLE_MIN_GAIN]
         hits.sort(key=lambda x: float(x[1]["gain"]), reverse=True)
+        n_full = len(hits)
+        # 2026-11-15 用户要求：不足 5 只时，涨幅超过 80% 的也补进来（凑满为止）
+        if len(hits) < STOCK_CYCLE_TOP_N:
+            picked = {c for c, _ in hits}
+            relaxed = sorted(
+                ((c, cycles[c]) for c in comps
+                 if c in cycles and c not in picked
+                 and float(cycles[c]["gain"]) >= STOCK_CYCLE_RELAX_GAIN),
+                key=lambda x: float(x[1]["gain"]), reverse=True)
+            hits += relaxed[:STOCK_CYCLE_TOP_N - len(hits)]
         hits = hits[:STOCK_CYCLE_TOP_N]
+        n_relaxed = len(hits) - n_full
         scanned = sum(1 for c in comps if c in cycles)
 
         kline = load_sector_kline(sec["code"])
@@ -505,8 +518,11 @@ def _render_signal_trends(state_df: pd.DataFrame):
                 chg = float(win["close"].iloc[-1]) / float(win["close"].iloc[0]) - 1.0
 
         tag = "🔶 仅原始版 · " if sec["source"] == "raw_only" else ""
+        stock_label = f"翻倍股 {n_full} 只"
+        if n_relaxed:
+            stock_label += f" · 放宽 {n_relaxed} 只（{STOCK_CYCLE_RELAX_GAIN:.0%}+）"
         label = (f"{tag}{sec['name']} · {STATE_EMOJI.get(sec['state'], '')}{sec['state']} · "
-                 f"近{TREND_WINDOW_DAYS}日 {chg * 100:+.1f}% · 翻倍股 {len(hits)} 只")
+                 f"近{TREND_WINDOW_DAYS}日 {chg * 100:+.1f}% · {stock_label}")
 
         with st.expander(label, expanded=(i < 3)):
             # 一行 (1 + STOCK_CYCLE_TOP_N) 列：左 1 列 = 行业迷你走势，右 N 列 = 各 1 只个股
@@ -548,8 +564,10 @@ def _render_signal_trends(state_df: pd.DataFrame):
 
                     code, cyc = hits[j]
                     st.caption(f"**{names.get(code) or code}**（{code}）")
+                    _relax = float(cyc["gain"]) < STOCK_CYCLE_MIN_GAIN
                     st.caption(f"周期 **{float(cyc['gain']) * 100:+.0f}%**"
-                               f"{'（进行中）' if cyc.get('ongoing') else ''}")
+                               f"{'（进行中）' if cyc.get('ongoing') else ''}"
+                               f"{' · ' + format(STOCK_CYCLE_RELAX_GAIN, '.0%') + '+ 放宽' if _relax else ''}")
                     d0 = str(cyc["start_date"])[:10]
                     d1 = str(cyc["end_date"])[:10]
                     st.caption(f"{d0[5:]} → {d1[5:]}")
@@ -569,6 +587,7 @@ def _render_signal_trends(state_df: pd.DataFrame):
                             f"周期涨幅 {float(cyc['gain']) * 100:+.0f}% · "
                             f"{d0} → {d1} · {len(seg)} 个交易日"
                             f"{'（进行中）' if cyc.get('ongoing') else ''}"
+                            f"{'（不足5只放宽纳入·80%+）' if float(cyc['gain']) < STOCK_CYCLE_MIN_GAIN else ''}"
                         ),
                         dates=seg["date"], closes=seg["close"],
                         color="#E53935" if float(cyc["gain"]) >= 0 else "#43A047",
