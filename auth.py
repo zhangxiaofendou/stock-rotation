@@ -323,21 +323,32 @@ def render_diagnostics_panel(in_sidebar: bool = False) -> None:
 def _render_ledger_sync_block() -> None:
     """侧栏「本地 → 云库账本合并」按钮（仅在云库启用时由调用方显示）。"""
     st.markdown("---")
-    with st.expander("🔁 本地账本合并到云库"):
+    user = st.session_state.get(_SESSION_KEY) or ""
+    if not user:
+        st.caption("💾 登录后可在此合并本地账本到云库。")
+        return
+    # 仅在本地与云库存在差异时才显示操作按钮（常态不打扰，见 portfolio 页同款逻辑）
+    missing = 0
+    try:
+        from portfolio.ledger_sync import sync_local_ledger_to_pg
+        r = sync_local_ledger_to_pg(user, dry_run=True)
+        missing = int(r.get("inserted", 0))
+    except Exception:
+        return
+    if missing <= 0:
+        st.caption("💾 本地与云库账本一致，无需合并。")
+        return
+    with st.expander(f"🔁 本地账本合并到云库（{missing} 笔仅存在于本地）"):
         st.caption(
             "把本地存储模式下新增的持仓流水合并进云库：逐笔比对，只补云库缺失的，"
             "不覆盖不删除；重复点击不会插重。适用于「云库配置丢失降级本地」的恢复场景。"
         )
-        user = st.session_state.get(_SESSION_KEY) or ""
         col1, col2 = st.columns(2)
         with col1:
             do_dry = st.button("先查差异", key="ledger_sync_dry")
         with col2:
             do_sync = st.button("执行合并", key="ledger_sync_run")
         if not (do_dry or do_sync):
-            return
-        if not user:
-            st.warning("未获取到当前登录用户，请重新登录后再试。")
             return
         with st.spinner("正在比对两侧账本…"):
             try:

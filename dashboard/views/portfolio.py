@@ -1126,13 +1126,38 @@ def _render_sector_fill_report(service: PortfolioHoldings):
                "可在「修改标的元数据」手动补一个 881xxx 板块代码。")
 
 
+def _ledger_sync_diff(user_id: str) -> dict:
+    """轻量差异检测：本地有多少笔流水是云库没有的（不写任何数据）。
+
+    带 60s 会话缓存，避免每次 rerun 都读本地全量流水 + 查云库。
+    """
+    import time as _time
+    now = _time.time()
+    cache = st.session_state.get("_ledger_diff_cache") or {}
+    hit = cache.get(user_id)
+    if hit and (now - float(hit.get("at", 0))) < 60:
+        return hit
+    out = {"local": 0, "cloud": 0, "missing": 0, "ok": False}
+    try:
+        from portfolio.ledger_sync import sync_local_ledger_to_pg
+        r = sync_local_ledger_to_pg(user_id, dry_run=True)
+        out = {"local": r.get("local", 0), "cloud": r.get("cloud", 0),
+               "missing": r.get("inserted", 0), "ok": True}
+    except Exception:  # noqa: BLE001
+        pass
+    st.session_state["_ledger_diff_cache"] = {user_id: dict(out, at=now)}
+    return out
+
+
 def _render_ledger_sync_entry(user_id: str) -> None:
-    """持仓页顶部的「本地账本合并到云库」入口。
+    """持仓页的「本地账本合并到云库」入口（**仅在存在差异时显示**）。
 
     场景：云库配置（Secrets）丢失期间系统降级本地存储，本地账本新增的流水需要在
-    云库恢复后合并回去（幂等差集，只增不删）。放在持仓页顶部是因为这里就是用户
-    看持仓的地方，入口最显眼；侧栏自检面板里另有一份。
-    云库未启用时整块隐藏（本地模式下没有合并对象）。
+    云库恢复后合并回去（幂等差集，只增不删）。
+
+    常态（本地与云库一致）：只显示一行「✅ 账本一致」，不占空间、不制造困惑——
+    这是**补救工具**，不是日常操作入口。
+    异常（本地有云库没有的流水）：才展开成可操作按钮，并直接报出差多少笔。
     """
     try:
         from data.storage.pg_store import is_enabled
@@ -1140,10 +1165,19 @@ def _render_ledger_sync_entry(user_id: str) -> None:
             return
     except Exception:
         return
-    with st.expander("🔁 本地账本合并到云库（配置丢失期间的本地新增流水）"):
+
+    diff = _ledger_sync_diff(user_id)
+    if not diff.get("ok"):
+        return
+    missing = int(diff.get("missing", 0))
+    if missing <= 0:
+        st.caption(f"✅ 本地与云库账本一致（{diff.get('cloud', 0)} 笔流水，无需合并）")
+        return
+
+    with st.expander(f"🔁 本地账本合并到云库（{missing} 笔仅存在于本地）"):
         st.caption(
-            "把本地存储模式下新增的持仓流水合并进云库：逐笔比对，只补云库缺失的，"
-            "不覆盖不删除；重复点击不会插重。云库数据才是跨设备/重部署的权威副本。"
+            "检测到本地账本有云库没有的流水（多半是云库配置丢失期间的本地新增）。"
+            "合并按逐笔比对执行：只补云库缺失的，不覆盖不删除；重复点击不会插重。"
         )
         c1, c2 = st.columns(2)
         with c1:
@@ -1159,6 +1193,7 @@ def _render_ledger_sync_entry(user_id: str) -> None:
             except Exception as e:  # noqa: BLE001
                 st.error(f"同步执行失败：{e}")
                 return
+        st.session_state.pop("_ledger_diff_cache", None)
         if r.get("ok"):
             verb = "将插入" if (do_dry and not do_sync) else "已插入"
             st.success(
