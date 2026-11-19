@@ -18,6 +18,41 @@ logger = get_logger(__name__)
 
 
 # ============================================================
+# akshare 接口改名兼容（2026-11-19）
+# ============================================================
+# akshare 1.20.44 / 1.20.45 大批接口改名且**不保留旧名**（调用旧名直接
+# AttributeError）。requirements 用 akshare>=1.16.0 不锁版本，云端可能装到
+# 任意一侧，故集中在此做「新名优先、旧名回退」的兼容。
+# 以后遇到新改名，只需在这里加一行映射即可，不必改各处调用。
+_AK_ALIASES = {
+    # 1.20.44
+    "stock_zh_index_daily": "index_zh_daily_sina",
+    # 1.20.45
+    "tool_trade_date_hist_sina": "calendar_trade_date_hist_sina",
+    "stock_individual_fund_flow": "stock_fund_flow_individual_hist_em",
+    "stock_market_fund_flow": "stock_fund_flow_market_em",
+    "stock_sector_fund_flow_rank": "stock_fund_flow_sector_rank_em",
+    "stock_concept_fund_flow": "stock_fund_flow_concept_em",
+}
+
+
+def _ak_call(ak, name: str, *args, **kwargs):
+    """按「新名优先、旧名回退」调用 akshare 接口。
+
+    name 传旧名（项目里一直用的名字），内部先试新名（1.20.44+），
+    没有再从 ak 上取旧名。两者都没有才抛 AttributeError。
+    """
+    new_name = _AK_ALIASES.get(name)
+    candidates = [n for n in (new_name, name) if n]
+    for candidate in candidates:
+        fn = getattr(ak, candidate, None)
+        if fn is not None:
+            return fn(*args, **kwargs)
+    raise AttributeError(
+        f"akshare 既无 {new_name} 也无 {name}，请检查 akshare 版本或更新 _AK_ALIASES 映射")
+
+
+# ============================================================
 # 重试装饰器
 # ============================================================
 def retry_on_failure(
@@ -280,7 +315,7 @@ class AkShareSource(BaseDataSource):
     def get_market_fund_flow(self) -> Optional[pd.DataFrame]:
         """获取市场资金流"""
         logger.info("获取市场资金流...")
-        df = self.ak.stock_market_fund_flow()
+        df = _ak_call(self.ak, "stock_market_fund_flow")
         if df is not None and not df.empty:
             logger.info(f"获取到市场资金流 {len(df)} 条")
         return df
@@ -289,7 +324,7 @@ class AkShareSource(BaseDataSource):
     def get_concept_fund_flow(self) -> Optional[pd.DataFrame]:
         """获取概念资金流"""
         logger.info("获取概念资金流...")
-        df = self.ak.stock_concept_fund_flow()
+        df = _ak_call(self.ak, "stock_concept_fund_flow")
         if df is not None and not df.empty:
             logger.info(f"获取到概念资金流 {len(df)} 条")
         return df
@@ -306,7 +341,7 @@ class AkShareSource(BaseDataSource):
             DataFrame
         """
         logger.info(f"获取行业资金流排名, 指标: {indicator}")
-        df = self.ak.stock_sector_fund_flow_rank(indicator=indicator)
+        df = _ak_call(self.ak, "stock_sector_fund_flow_rank", indicator=indicator)
         if df is not None and not df.empty:
             logger.info(f"获取到行业资金流排名 {len(df)} 条")
         return df
@@ -324,7 +359,7 @@ class AkShareSource(BaseDataSource):
             DataFrame
         """
         logger.info(f"获取个股资金流: {stock}, 市场: {market}")
-        df = self.ak.stock_individual_fund_flow(stock=stock, market=market)
+        df = _ak_call(self.ak, "stock_individual_fund_flow", stock=stock, market=market)
         if df is not None and not df.empty:
             logger.info(f"获取到 {stock} 资金流 {len(df)} 条")
         return df
@@ -438,9 +473,13 @@ class AkShareSource(BaseDataSource):
             DataFrame
         """
         logger.info(f"获取基准指数历史: {symbol}")
-        # stock_zh_index_daily 需要带 sh/sz 前缀
-        df = self.ak.stock_zh_index_daily(symbol=symbol)
+        # akshare 1.20.44 起 stock_zh_index_daily 更名为 index_zh_daily_sina，
+        # 用统一兼容层「新名优先、旧名回退」（见文件头 _ak_call / _AK_ALIASES）。
+        df = _ak_call(self.ak, "stock_zh_index_daily", symbol=symbol)
+        # 列名归一化：新版个别版本可能把 date 写成日期索引，兜底还原成 date 列
         if df is not None and not df.empty:
+            if "date" not in df.columns and df.index.name == "date":
+                df = df.reset_index()
             logger.info(f"获取到基准指数 {symbol} 历史 {len(df)} 条")
         return df
 
@@ -451,7 +490,7 @@ class AkShareSource(BaseDataSource):
     def get_trade_calendar(self) -> Optional[pd.DataFrame]:
         """获取交易日历"""
         logger.info("获取交易日历...")
-        df = self.ak.tool_trade_date_hist_sina()
+        df = _ak_call(self.ak, "tool_trade_date_hist_sina")
         if df is not None and not df.empty:
             logger.info(f"获取到交易日历 {len(df)} 条")
         return df

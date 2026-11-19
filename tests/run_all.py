@@ -64,6 +64,7 @@ SUITES = [
     ("实时批量+行业回退", "tests/selfcheck_eastmoney_batch.py"),
     ("部署版本角标+名称归一化兜底", "tests/selfcheck_version_and_normalized_match.py"),
     ("买入持有行业走势+周期翻倍个股", "tests/selfcheck_signal_trends.py"),
+    ("akshare 接口改名兼容（1.20.44+）", "tests/selfcheck_akshare_rename.py"),
     ("禁止撞标准库文件名", "tests/selfcheck_no_stdlib_shadow.py"),
     ("板块分布快照与描述性页签", "tests/selfcheck_breadth_snapshot.py"),
     ("板块分布快照每日自动更新", "tests/selfcheck_breadth_autoupdate.py"),
