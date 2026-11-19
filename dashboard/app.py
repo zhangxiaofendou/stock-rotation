@@ -946,6 +946,23 @@ def _startup_background_tasks(user: str) -> None:
     except Exception:
         logger.warning("新闻摘要自动保鲜失败（不影响页面）", exc_info=True)
 
+    # 分布快照自动保鲜（2026-11-19）：live 快照缺失/陈旧时后台重算一次（约 75s，
+    # 低优先级后台线程，不阻塞页面），每天最多一次。生成模块只在这里 import，
+    # 页面渲染路径（breadth_snapshot/signal_perf）仍不 import 生成脚本（架构铁律）。
+    _t0 = time.time()
+    _note = ""
+    try:
+        from dashboard.components.breadth_snapshot_auto_refresh import ensure_fresh as _bs_fresh
+        _bs = _bs_fresh()
+        _note = _bs.get("reason") or ""
+        if _bs.get("attempted"):
+            logger.info("分布快照自动保鲜：%s", _note)
+    except Exception:
+        _note = "失败"
+        logger.warning("分布快照自动保鲜失败（不影响页面）", exc_info=True)
+    finally:
+        record("刷新分布快照", time.time() - _t0, (_note or "")[:120])
+
     status_end("准备完成")
     finish_startup()
 

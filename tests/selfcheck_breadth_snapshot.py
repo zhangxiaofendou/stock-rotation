@@ -109,11 +109,25 @@ def main():
                 continue
             if re.search(r"\b(import|from)\b.*build_breadth_snapshot", line):
                 imported.append(str(f.relative_to(ROOT)))
-    allowed = {"data\\daily_pipeline.py", "data/daily_pipeline.py"}
+    # 2026-11-19：breadth_snapshot_auto_refresh 是后台保鲜模块（由 app 后台任务调用），
+    # 与 daily_pipeline 同属「允许 import 生成脚本」的后台侧，不是页面渲染路径。
+    allowed = {
+        "data\\daily_pipeline.py", "data/daily_pipeline.py",
+        "dashboard\\components\\breadth_snapshot_auto_refresh.py",
+        "dashboard/components/breadth_snapshot_auto_refresh.py",
+    }
     illegal = [f for f in imported if f not in allowed]
     ck(not illegal, "页面渲染路径未 import 生成脚本（非法调用方 %s）" % (illegal[:3] or "clean"))
-    ck(any(f in allowed for f in imported),
-       "每日管线确实 import 了生成脚本（每日自动更新的接线证据）")
+    ck(any(f in " ".join(allowed) and f in imported for f in allowed),
+       "每日管线/后台保鲜确实 import 了生成脚本（自动更新的接线证据）")
+    # 真正的渲染路径必须零 import（放宽 allowlist 不能丢掉这条防线）
+    for rel in ("dashboard/components/breadth_snapshot.py",
+                "dashboard/views/signal_perf.py"):
+        src = (ROOT / rel).read_text(encoding="utf-8")
+        hits = [ln for ln in src.splitlines()
+                if re.search(r"\b(import|from)\b.*build_breadth_snapshot", ln)
+                and not ln.strip().startswith("#")]
+        ck(not hits, "渲染路径 %s 不 import 生成脚本" % rel)
 
     # ---- 4 图表与形态迁移 ----
     fig = charts.heatmap(k0, 60)

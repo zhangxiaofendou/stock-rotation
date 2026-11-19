@@ -72,7 +72,9 @@ SUITES = [
     ("板块分布快照每日自动更新", "tests/selfcheck_breadth_autoupdate.py"),
     ("板块指数早期补数", "tests/selfcheck_index_backfill.py"),
     ("新闻对账：朝闻天下→板块→九宫格", "tests/selfcheck_news_mapping.py"),
+    ("生态观察8页签真机渲染自查", "tests/selfcheck_signal_perf_tabs.py"),
     ("新闻摘要自动保鲜", "tests/selfcheck_news_auto_refresh.py"),
+    ("分布快照自动保鲜", "tests/selfcheck_breadth_autofresh.py"),
     ("本地账本→云库合并同步", "tests/selfcheck_ledger_sync.py"),
 ]
 
