@@ -216,6 +216,9 @@ def _render_recon_result(r: dict):
         import pandas as pd
         rows = []
         for m in r["matched"]:
+            news_list = m.get("news") or []
+            # 命中新闻原句：每条一行，最多 5 条（build_recon 已截断）
+            news_text = "\n".join("· " + s for s in news_list) if news_list else "—"
             rows.append({
                 "板块": "%s（%s）" % (m["sector_name"], m["sector_code"] or "?"),
                 "命中词": "、".join(m["words"]),
@@ -223,10 +226,18 @@ def _render_recon_result(r: dict):
                 "机会版状态": m["raw_state"] or "—",
                 "趋势": m["trend"] or "—",
                 "状态日期": r.get("states_date") or "—",
+                "命中新闻": news_text,
             })
         df = pd.DataFrame(rows)
         st.markdown("**命中板块与当前九宫格状态**（确认版=闸门+平滑，机会版=纯原始判定）")
-        st.dataframe(df, width="stretch", hide_index=True)
+        st.dataframe(
+            df, width="stretch", hide_index=True,
+            column_config={
+                "命中新闻": st.column_config.TextColumn(
+                    "命中新闻", width="large",
+                    help="包含该板块命中词的新闻原句（来自朝闻天下摘要）"),
+            },
+        )
         if not r.get("states_ok"):
             st.caption("九宫格状态暂不可用（板块指标数据未就绪），仅展示新闻词与板块的关联。")
         st.caption(
@@ -264,9 +275,11 @@ def _render_news_recon():
         m = titles.get("_meta") or {}
         dates = [d.get("date") for d in titles.get("dates") or [] if d.get("date")]
         latest = max(dates) if dates else "—"
+        gen_at = m.get("generated_at", "—")
         st.caption(
-            "数据来源：央视网《朝闻天下》文字摘要 · 每日管线自动抓取 · "
-            f"覆盖 {len(dates)} 天（最新 {latest}）· 抓取时间 {m.get('generated_at', '—')}（非实时）"
+            "数据来源：央视网《朝闻天下》文字摘要（每日管线自动抓取）· "
+            f"**覆盖 {len(dates)} 天，最新一期 {latest}** · "
+            f"上次抓取于 {gen_at}（非实时；抓取时间只是执行时刻，数据日期看「最新一期」）"
         )
         r = nmap.build_recon()
         _render_recon_result(r)

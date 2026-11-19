@@ -102,17 +102,29 @@ def _all_titles_text(titles: dict) -> tuple:
     return ("\n".join(lines), lines, latest)
 
 
-def match_text(text: str, words: dict) -> list:
-    """在文本里做子串匹配 → [{word, sectors:[{code,name}]}]，按词首现顺序。"""
+def match_text(text: str, words: dict, items: list | None = None) -> list:
+    """在文本里做子串匹配 → [{word, sector_names, news: [...]}]，按词首现顺序。
+
+    items：新闻条目列表（每条一句）。给定时，额外记录**包含该词的新闻原句**
+    到 hit["news"]（2026-11-19 用户要求「把命中的新闻内容也放进来」）。
+    不给 items 时行为与旧版完全一致（向后兼容自检与其它调用）。
+    """
     hits: list = []
     seen_words: set = set()
+    item_list = list(items or [])
     for word, sector_names in (words or {}).items():
         if not word or word not in text:
             continue
         if word in seen_words:
             continue
         seen_words.add(word)
-        hits.append({"word": word, "sector_names": list(sector_names or [])})
+        # 命中该词的新闻原句（保留条目顺序，最多 5 条，避免表格过长）
+        news = [s for s in item_list if word in s][:5] if item_list else []
+        hits.append({
+            "word": word,
+            "sector_names": list(sector_names or []),
+            "news": news,
+        })
     return hits
 
 
@@ -205,7 +217,10 @@ def build_recon(text: str | None = None) -> dict:
     text 传入：页面手动粘贴文本走同一链路（兜底 / 即时查询）。
     """
     if text:
-        merged, items, latest = text, [s.strip() for s in text.split("\n") if s.strip()], ""
+        # 粘贴文本：换行优先；若无换行则按中文分号「；」拆（贴整段摘要的场景）
+        import re as _re
+        parts = [s.strip() for s in _re.split(r"[\n；;]", text) if s.strip()]
+        merged, items, latest = text, parts, ""
         source = "pasted"
     else:
         titles = load_latest_titles()
@@ -227,7 +242,7 @@ def build_recon(text: str | None = None) -> dict:
         return result
 
     words = load_news_map().get("words") or {}
-    hits = match_text(merged, words)
+    hits = match_text(merged, words, items=items)   # items 用于带出命中新闻原句
     if not hits:
         return result
 
@@ -250,14 +265,14 @@ def build_recon(text: str | None = None) -> dict:
                 # 映射表写了未知名（不该发生，自检守着），降级为未知板块展示
                 key = "?" + sname
                 row = agg.setdefault(key, {
-                    "sector_code": "", "sector_name": sname, "words": [],
+                    "sector_code": "", "sector_name": sname, "words": [], "news": [],
                     "state": None, "raw_state": None, "trend": None,
                     "pending_days": None, "confirmed_days": None,
                 })
             else:
                 st = states.get(code) or {}
                 row = agg.setdefault(code, {
-                    "sector_code": code, "sector_name": sname, "words": [],
+                    "sector_code": code, "sector_name": sname, "words": [], "news": [],
                     "state": st.get("state"), "raw_state": st.get("raw_state"),
                     "trend": st.get("trend"),
                     "pending_days": st.get("pending_days"),
@@ -265,6 +280,10 @@ def build_recon(text: str | None = None) -> dict:
                 })
             if h["word"] not in row["words"]:
                 row["words"].append(h["word"])
+            # 累加命中该板块任一词的新闻原句（去重、保序）
+            for n in h.get("news") or []:
+                if n not in row["news"]:
+                    row["news"].append(n)
 
     result["matched"] = list(agg.values())
     result["companies"] = _named_companies(merged)

@@ -935,6 +935,17 @@ def _startup_background_tasks(user: str) -> None:
     except Exception:
         logger.warning("后台持仓补全步骤计时失败", exc_info=True)
 
+    # 新闻摘要自动保鲜（2026-11-19）：数据陈旧时后台抓一次，每天最多一次。
+    # 抓取模块只在这里（后台任务）import，页面渲染路径零外网依赖（架构铁律）。
+    try:
+        from dashboard.components.news_auto_refresh import ensure_fresh
+        _news = ensure_fresh()
+        if _news.get("attempted"):
+            logger.info("新闻摘要自动保鲜：%s（最新 %s）",
+                        _news.get("reason"), _news.get("latest_date"))
+    except Exception:
+        logger.warning("新闻摘要自动保鲜失败（不影响页面）", exc_info=True)
+
     status_end("准备完成")
     finish_startup()
 

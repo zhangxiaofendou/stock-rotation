@@ -95,6 +95,17 @@ def main():
     multi = [h for h in nm.match_text("人形机器人量产提速", words) if h["word"] == "人形机器人"]
     ck(multi and len(multi[0]["sector_names"]) >= 2, "一词可命中多板块")
 
+    # ---- 2b 命中新闻原句带出（2026-11-19 用户要求）----
+    items = ["新版医保药品目录发布", "生猪价格反弹", "今天天气不错"]
+    hit_med = [h for h in nm.match_text("\n".join(items), words, items=items)
+               if h["word"] == "医保"]
+    ck(hit_med and hit_med[0].get("news") == ["新版医保药品目录发布"],
+       "match_text 带 items 时应带出命中该词的新闻原句")
+    hit_noitems = [h for h in nm.match_text("新版医保药品目录发布", words)
+                   if h["word"] == "医保"]
+    ck(hit_noitems and hit_noitems[0].get("news") == [],
+       "不给 items 时 news 为空（向后兼容旧调用）")
+
     # ---- 3 build_recon 粘贴路径（patch 状态与名称表，自包含） ----
     text = "新版医保药品目录发布；半导体设备出货回暖；宁德时代发布固态电池进展；生猪价格反弹。"
     with patch.object(nm, "_sector_states", return_value=dict(FIXTURE_STATES)), \
@@ -110,6 +121,9 @@ def main():
     ck("半导体" in smap and smap["半导体"]["raw_state"] == "⑥弱转强",
        "板块关联到机会版状态")
     ck(smap.get("电池", {}).get("words") == ["固态电池"], "板块聚合命中词")
+    # 板块行应带命中新闻原句（粘贴路径按行拆 item）
+    ck(smap.get("电池", {}).get("news") == ["宁德时代发布固态电池进展"],
+       "板块行带出命中该词的新闻原句")
     comps = {c["name"]: c for c in r["companies"]}
     ck("宁德时代" in comps and comps["宁德时代"]["code"] == "300750",
        "点名公司按简称匹配")
@@ -196,10 +210,23 @@ def main():
             # 抓取模块」等说明文字不算（breadth 自检的宽松正则在措辞撞车时会误报）
             if re.search(r"^\s*(from|import)\s+\S*fetch_zwtx_titles", line):
                 imported.append(str(f.relative_to(ROOT)))
-    allowed = {"data\\daily_pipeline.py", "data/daily_pipeline.py"}
+    # 允许的 import 方：每日管线（管线步骤）+ 后台保鲜模块（由 app 后台任务调用，
+    # 不参与页面渲染，架构上与 news_mapping 渲染路径隔离）。
+    # 页面渲染路径 news_mapping.py / signal_perf.py 仍严格禁止 import（下方单独断言）。
+    allowed = {
+        "data\\daily_pipeline.py", "data/daily_pipeline.py",
+        "dashboard\\components\\news_auto_refresh.py",
+        "dashboard/components/news_auto_refresh.py",
+    }
     illegal = [f for f in imported if f not in allowed]
     ck(not illegal, "页面渲染路径未 import 抓取模块（非法 %s）" % (illegal[:3] or "clean"))
     ck(any(f in allowed for f in imported), "每日管线确实 import 了抓取模块")
+    # 渲染路径两个文件必须显式无 import（allowlist 放宽后仍需守住这条线）
+    for render_rel in ("dashboard/components/news_mapping.py",
+                       "dashboard/views/signal_perf.py"):
+        rtxt = (ROOT / render_rel).read_text(encoding="utf-8")
+        ck(not re.search(r"^\s*(from|import)\s+\S*fetch_zwtx_titles", rtxt, re.M),
+           "渲染路径 %s 无抓取模块 import" % render_rel)
     page = (ROOT / "dashboard" / "views" / "signal_perf.py").read_text(encoding="utf-8")
     ck('"新闻对账"' in page, "页面含「新闻对账」页签")
     ck("不构成投资建议" in page, "页面含免责声明")
@@ -234,6 +261,7 @@ def main():
     if seen["dfs"]:
         cols = set(seen["dfs"][0].columns)
         ck({"确认版状态", "机会版状态"}.issubset(cols), "mock 渲染：双版本状态列齐备")
+        ck("命中新闻" in cols, "mock 渲染：表格含「命中新闻」列（用户要求展示命中内容）")
         ck(not ({"买入", "卖出", "强度分", "排名", "建议"} & cols),
            "mock 渲染：表内无买卖/打分列")
     ck(any("不构成投资建议" in c for c in seen["captions"] + seen["infos"]),
