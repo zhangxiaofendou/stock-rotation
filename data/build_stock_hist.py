@@ -25,6 +25,7 @@ import json
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
 
 import pandas as pd
 
@@ -315,6 +316,7 @@ def build_cycle_index() -> dict:
         logger.warning(f"写入周期索引失败: {e}")
         return {"rows": 0, "files": len(files), "ok": False}
     logger.info(f"周期索引已落盘：{len(rows)}/{len(files)} 只 → {CYCLE_INDEX_PATH}")
+    _mark_cycle_index_built()   # 记录生成时刻，供按需重建判定
     return {"rows": len(rows), "files": len(files), "ok": True}
 
 
@@ -344,6 +346,47 @@ def cycle_index_stale(idx_path=None, stock_dir=None) -> bool:
         return idx_rows < files * 0.9
     except Exception:  # noqa: BLE001
         return True
+
+
+def cycle_index_needs_rebuild() -> bool:
+    """判断周期索引是否需要重建（2026-11-19 按需重建优化）。
+
+    与 ``cycle_index_stale`` 的区别：
+      * cycle_index_stale 只看「行数 vs 文件数」，漏得掉「文件数没变但行情变了」；
+      * 本函数用**时间判据**：只要任一某个股 parquet 的修改时间晚于索引
+        生成时刻，就说明个股数据更新过 → 必须重建。
+
+    判据实现：索引旁写一个 ``.built_at`` 标记文件（记录 build_cycle_index 完成时刻）。
+    比较个股目录最新 mtime 与该标记；标记不存在（旧版本索引）时保守返回 True 重建一次。
+    """
+    marker = Path(str(CYCLE_INDEX_PATH) + ".built_at")
+    if not CYCLE_INDEX_PATH.exists() or not marker.exists():
+        return True   # 索引或标记不存在 → 保守重建
+    try:
+        built_at = float(marker.read_text(encoding="utf-8").strip())
+    except Exception:  # noqa: BLE001
+        return True
+    d = Path(str(PARQUET_DIR)) / "stock_hist"
+    if not d.is_dir():
+        return False
+    # 只要有一个文件的 mtime 晚于索引生成时刻（留 2 秒容差避开写入竞态），就需重建
+    try:
+        for f in d.glob("*.parquet"):
+            if f.stat().st_mtime > built_at + 2:
+                return True
+    except Exception:  # noqa: BLE001
+        return True
+    return False
+
+
+def _mark_cycle_index_built():
+    """在周期索引落地后写完成时刻标记（供 cycle_index_needs_rebuild 判定）。"""
+    try:
+        marker = Path(str(CYCLE_INDEX_PATH) + ".built_at")
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(str(time.time()), encoding="utf-8")
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _update_names(codes, workers: int = 4):
@@ -543,8 +586,9 @@ def fill_full_market(min_stocks: int = 3000, max_rounds: int = 8,
     # 日常：覆盖已足 → 只跑一轮增量（不重复抓 5600 只）。
     # 之前用「索引不过时」(cycle_index_stale) 才走此路径，会导致文件数不变、但行情
     # 变了（翻倍股名单变动）时索引不刷新——stale 只看「行数/文件数」比，不比内容。
-    # 改为覆盖已足即走日常路径，并在返回前每日无条件重建一次周期索引（全市场约 47s，
-    # 放在后台任务里零压力），榜单才能日日跟上最新行情。
+    # 2026-11-19 优化：返回前改为**按需重建**周期索引（原为无条件重建，~47s 固定开销）。
+    # 用 mtime 判据：增量若真的更新了个股文件（mtime 变新）就重建；全部跳过则跳过，
+    # 既覆盖「行情变动但文件数不变」，又省掉无变化日的 47 秒。
     if stats["cached"] >= min_stocks:
         _accum(enrich_stock_hist())
         stats["rounds"] = 1
@@ -553,7 +597,11 @@ def fill_full_market(min_stocks: int = 3000, max_rounds: int = 8,
         stats["reason"] = "覆盖已达标，执行常规增量"
         stats["elapsed"] = round(time.time() - started, 1)
         try:
-            build_cycle_index()
+            if cycle_index_needs_rebuild():
+                logger.info("个股增量有更新，重建周期索引…")
+                build_cycle_index()
+            else:
+                logger.info("个股增量无变化，跳过周期索引重建（省约 47s）")
         except Exception as e:  # noqa: BLE001
             logger.warning(f"日常增量后重建周期索引失败（不影响抓取）: {e}")
         return stats

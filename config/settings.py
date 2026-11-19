@@ -180,3 +180,11 @@ DATA_STALE_HOURS = 24
 BATCH_SIZE = 10
 # 批次间休眠时间（秒），避免触发频率限制
 BATCH_SLEEP = 1
+# 板块行情拉取并发度（2026-11-19 优化）：90 个板块原为串行，实测 8 并发
+# 无 DNS 限流（24 个请求/8 并发 1.43s 全成功）。设为 1 即退回串行；
+# 环境变量 SECTOR_FETCH_WORKERS 可覆盖（如临时限流时设 2 降速）。
+try:
+    SECTOR_FETCH_WORKERS = int(os.environ.get("SECTOR_FETCH_WORKERS", "8"))
+except (TypeError, ValueError):
+    SECTOR_FETCH_WORKERS = 8
+SECTOR_FETCH_WORKERS = max(1, min(16, SECTOR_FETCH_WORKERS))

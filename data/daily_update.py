@@ -16,6 +16,7 @@ import sys
 import time
 import logging
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
@@ -28,7 +29,7 @@ if _logger.handlers:
 import pandas as pd
 
 from config.logger import get_logger
-from config.settings import BATCH_SIZE, BATCH_SLEEP
+from config.settings import BATCH_SIZE, BATCH_SLEEP, SECTOR_FETCH_WORKERS
 from config.sector_map import SW_LEVEL2_MAP
 from data.sources import get_data_source, BaseDataSource
 from data.storage.parquet_store import ParquetStore
@@ -88,13 +89,38 @@ def update_all_sectors(source: BaseDataSource, parquet: ParquetStore,
     logger.info(f"开始增量更新 {total} 个同花顺行业板块（{'预览模式' if dry_run else '正式模式'}）")
     logger.info(f"=" * 60)
 
+    # 并发预取（2026-11-19 优化）：原循环同步调 get_sw_index_hist，90 个板块串行，
+    # 每个失败还要退避 14 秒 → 是 16 分钟更新的最大嫌疑。
+    # 这里先把「网络请求」并发拿齐（写盘/合并仍在下面串行，不动原有逻辑）。
+    # SECTOR_FETCH_WORKERS=1 即退回串行（限流应急），环境变量可覆盖。
+    prefetched = {}
+    if SECTOR_FETCH_WORKERS > 1:
+        t0 = time.time()
+        def _fetch_one(code):
+            try:
+                return code, source.get_sw_index_hist(symbol=code, period="day")
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"预取 {code} 失败: {e}")
+                return code, None
+        with ThreadPoolExecutor(max_workers=SECTOR_FETCH_WORKERS) as ex:
+            for fut in as_completed([ex.submit(_fetch_one, c) for c in codes]):
+                code, df = fut.result()
+                prefetched[code] = df
+        logger.info(f"并发预取 {total} 个板块完成，耗时 {time.time()-t0:.1f}s "
+                    f"（并发度 {SECTOR_FETCH_WORKERS}）")
+    else:
+        logger.info("并发预取已关闭（SECTOR_FETCH_WORKERS=1），走串行")
+
     for i, code in enumerate(codes):
         name = SW_LEVEL2_MAP[code][0]
         prefix = f"[{i+1}/{total}]"
 
         try:
-            # 1. 从当前数据源拉取全量历史（同花顺行业 K 线）
-            df_new = source.get_sw_index_hist(symbol=code, period="day")
+            # 1. 从预取结果取（并发模式）或现场拉取（串行模式）
+            if SECTOR_FETCH_WORKERS > 1:
+                df_new = prefetched.get(code)
+            else:
+                df_new = source.get_sw_index_hist(symbol=code, period="day")
             if df_new is None or df_new.empty:
                 logger.warning(f"{prefix} {code} {name}: 数据源返回空数据")
                 errors += 1

@@ -525,12 +525,15 @@ def run_module(mod: str) -> int:
     return r.returncode
 
 
-def run_with_retry(mod: str, tries: int = 2, backoff: int = 300) -> int:
+def run_with_retry(mod: str, tries: int = 2, backoff: int = 60) -> int:
     """
     带重试地运行一个 python -m 模块（用于联网拉取等易失败步骤）。
 
     失败（returncode≠0）时按 backoff 秒退避重试，最多 tries 次。
     覆盖"22:00 当晚短暂断网/接口抖动"的场景，避免当日直接跳过。
+
+    2026-11-19 优化：backoff 从 300 秒收紧到 60 秒。偶发抖动通常几秒~几十秒
+    即恢复，等 5 分钟太久；2 次重试仍能覆盖，最坏等待从 300 秒降到 60 秒。
     """
     rc = 1
     for i in range(tries):
@@ -587,6 +590,20 @@ def main():
     run_error = None
     today = datetime.now().strftime("%Y-%m-%d")
 
+    # 分步计时（2026-11-19）：管线此前只记「步骤成败」不记「每步耗时」，
+    # 出问题时无法定位瓶颈。这里给每次 steps.append 自动带上距上一步的耗时，
+    # 写进 pipeline_run_log.steps（字符串字段，向后兼容，历史记录照常可读）。
+    _step_t0 = [time.time()]
+
+    def _step(summary: str):
+        now = time.time()
+        elapsed = now - _step_t0[0]
+        _step_t0[0] = now
+        step_text = f"{summary} ({elapsed:.1f}s)"
+        steps.append(step_text)
+        logger.info("  └ 步骤耗时 %.1fs · %s", elapsed, summary)
+        return step_text
+
     # 0. 确保板块宇宙就绪（东财行业清单 → config.sector_map），并刷新 SQLite 元数据
     try:
         from data.sources import get_data_source
@@ -600,9 +617,9 @@ def main():
     # 0. 真实交易日历（含法定节假日）best-effort 保证已入库，供后续判断使用
     try:
         ensure_trade_calendar()
-        steps.append("交易日历: ok")
+        _step("交易日历: ok")
     except Exception as e:
-        steps.append(f"交易日历: 跳过({e})")
+        _step(f"交易日历: 跳过({e})")
 
     # 目标：补到最新交易日收盘。任意时点运行都以此为目标，天然支持"失败后续补"。
     # 必须把当前时刻一并传入，否则早盘 07:30 兜底自动化会把目标错误地定在
@@ -635,13 +652,13 @@ def main():
                 "SELECT event_date FROM signal_events ORDER BY event_date DESC LIMIT 1",
                 "SELECT COUNT(*) FROM signal_events",
             )
-            steps.append("信号事件同步: ok")
+            _step("信号事件同步: ok")
             # 同步账本后增量补全信号后续表现，保证绩效数据不滞后。
             enrich_signal_performance()
-            steps.append("信号表现补全: ok")
+            _step("信号表现补全: ok")
             # 管线末尾生成当日盘后报告（含通知）
             generate_daily_report()
-            steps.append("盘后报告: ok")
+            _step("盘后报告: ok")
         else:
             # 非交易日但数据滞后：仍补跑到最新交易日收盘（如周六补周五数据），
             # 确保「当日更新失败 → 下一次有网时必补到最新交易日收盘」。
@@ -653,10 +670,10 @@ def main():
             logger.info(f"========== 每日全量更新管线 {today}（目标：{target} 收盘）==========")
             # 1. 板块行情（含快照失效）—— 联网步骤，失败自动重试（如实上报 returncode）
             try:
-                rc = run_with_retry("data.daily_update", tries=2, backoff=300)
-                steps.append("板块行情: ok" if rc == 0 else f"板块行情: 失败(rc={rc})")
+                rc = run_with_retry("data.daily_update", tries=2, backoff=60)
+                _step("板块行情: ok" if rc == 0 else f"板块行情: 失败(rc={rc})")
             except Exception as e:  # noqa: BLE001
-                steps.append(f"板块行情: 跳过({e})")
+                _step(f"板块行情: 跳过({e})")
             # 2. 基准指数（RS 强依赖，必须同步）
             # 独立容错 + 重试（2026-11-15）：原先第 2 步抛异常会中断整条管线，其后的
             # RS/趋势计算从未执行——云端指标数据曾因此停在 11-06（而板块行情已更新
@@ -672,24 +689,26 @@ def main():
                     except Exception as e:  # noqa: BLE001
                         logger.warning("基准指数更新失败（第 %d 次）：%s", attempt + 1, e)
                         if attempt == 0:
-                            time.sleep(60)
-                steps.append("基准指数: ok" if bm_ok else "基准指数: 失败(重试2次仍失败)")
+                            # 2026-11-19 优化：60→20 秒。基准接口抖动通常很快恢复，
+                            # 不必为一次失败白等 1 分钟（与板块行情 backoff 收紧同理）。
+                            time.sleep(20)
+                _step("基准指数: ok" if bm_ok else "基准指数: 失败(重试2次仍失败)")
             except Exception as e:  # noqa: BLE001
-                steps.append(f"基准指数: 跳过({e})")
+                _step(f"基准指数: 跳过({e})")
             # 3. RS 指标 + 横截面排名（rc≠0 如实记失败，不谎报 ok）
             try:
                 rc = run_module("indicators.calc_all")
-                steps.append("RS/横截面: ok" if rc == 0 else f"RS/横截面: 失败(rc={rc})")
+                _step("RS/横截面: ok" if rc == 0 else f"RS/横截面: 失败(rc={rc})")
             except Exception as e:  # noqa: BLE001
-                steps.append(f"RS/横截面: 跳过({e})")
+                _step(f"RS/横截面: 跳过({e})")
             _record_parquet_freshness("indicators/rs", os.path.join(str(PARQUET_DIR), "indicators", "rs"))
             _record_parquet_freshness("indicators/crowding", os.path.join(str(PARQUET_DIR), "indicators", "crowding"))
             # 4. 绝对价格趋势落盘（state_machine / scoring 读取）
             try:
                 recompute_trends()
-                steps.append("价格趋势: ok")
+                _step("价格趋势: ok")
             except Exception as e:  # noqa: BLE001
-                steps.append(f"价格趋势: 跳过({e})")
+                _step(f"价格趋势: 跳过({e})")
             _record_parquet_freshness("indicators/trend", TREND_DIR)
             # 4.5 确认因子落盘（资金流 + 分化度），无网络/无数据则优雅跳过
             try:
@@ -704,9 +723,9 @@ def main():
                     "SELECT date FROM sector_divergence ORDER BY date DESC LIMIT 1",
                     "SELECT COUNT(*) FROM sector_divergence",
                 )
-                steps.append("确认因子: ok")
+                _step("确认因子: ok")
             except Exception as e:
-                steps.append(f"确认因子: 跳过({e})")
+                _step(f"确认因子: 跳过({e})")
             # 5. 状态已经按最新指标重算，固化发生变化的状态事件供绩效/回放/报告复用。
             sync_signal_events()
             _record_sqlite_freshness(
@@ -714,53 +733,59 @@ def main():
                 "SELECT event_date FROM signal_events ORDER BY event_date DESC LIMIT 1",
                 "SELECT COUNT(*) FROM signal_events",
             )
-            steps.append("信号事件同步: ok")
+            _step("信号事件同步: ok")
             # 6. 补齐最近窗口信号事件的后续实际表现（T+5/T+20 收益、成败判定）。
             enrich_signal_performance()
-            steps.append("信号表现补全: ok")
+            _step("信号表现补全: ok")
             # 7. 管线末尾生成当日盘后报告（含通知）
             generate_daily_report()
-            steps.append("盘后报告: ok")
+            _step("盘后报告: ok")
             logger.info(f"========== 每日全量更新管线完成 {today}（已更新至 {target} 收盘）==========")
 
         # 9. 行业 K 线兜底补齐（无论行情是否 current，确保 90 行业齐全，修复个别板块漏拉）
         try:
             _backfill_missing_sector_klines()
-            steps.append("行业K线补齐: ok")
+            _step("行业K线补齐: ok")
         except Exception as e:  # noqa: BLE001
-            steps.append(f"行业K线补齐: 跳过({e})")
+            _step(f"行业K线补齐: 跳过({e})")
 
         # 8. 双源校验（AkShare/Tushare），未配置第二数据源则跳过
         try:
             from data.dual_source_check import run_dual_source_check
             ds = run_dual_source_check()
-            steps.append(f"双源校验: {ds.get('status')}")
+            _step(f"双源校验: {ds.get('status')}")
         except Exception as e:
-            steps.append(f"双源校验: 跳过({e})")
+            _step(f"双源校验: 跳过({e})")
 
         # 10. 个股日线（「上一轮上涨周期」榜单用）：一次后台任务循环补到覆盖达标。
         # 覆盖已足时仍只跑一轮增量；覆盖不足时循环，避免「用户关页面就停在半路」。
         try:
-            from data.build_stock_hist import fill_full_market, build_cycle_index
+            from data.build_stock_hist import (
+                fill_full_market, build_cycle_index, cycle_index_needs_rebuild)
             st_stats = fill_full_market()
-            # 每日无条件重建周期索引：行情变动（翻倍股名单变化）与个股文件数无关，
-            # 只靠 cycle_index_stale（比数）判定会漏掉「内容过期」。全市场约 47s，
-            # 放在每交易日 22:00 管线里零压力，榜单才能日日跟上最新行情。
+            # 周期索引按需重建（2026-11-19 优化）：此前每日无条件重建（~47s），
+            # 但多数日子个股数据没变化（增量跳过、无新增交易日），重建是纯浪费。
+            # 用 mtime 判据：个股 parquet 只要有一个比索引生成时刻新就重建，
+            # 覆盖「行情变动但文件数不变」场景（比旧的 cycle_index_stale 数量判据更准）。
             try:
-                build_cycle_index()
+                if cycle_index_needs_rebuild():
+                    logger.info("个股数据有更新，重建周期索引…")
+                    build_cycle_index()
+                else:
+                    logger.info("个股数据未变化，跳过周期索引重建（省约 47s）")
             except Exception as e:  # noqa: BLE001
-                steps.append(f"周期索引重建失败（不影响主管线）: {e}")
+                _step(f"周期索引重建失败（不影响主管线）: {e}")
             _rounds = int(st_stats.get("rounds", 1))
             _note = ("已补齐" if st_stats.get("done")
                      else str(st_stats.get("reason") or "本轮未达标"))
-            steps.append(
+            _step(
                 f"个股日线: {_rounds}轮 +{st_stats.get('ok', 0)}"
                 f"/跳过{st_stats.get('skipped', 0)}"
                 f"/失败{st_stats.get('failed', 0)}"
                 f"/缓存{st_stats.get('cached', 0)}只（{_note}）"
             )
         except Exception as e:  # noqa: BLE001
-            steps.append(f"个股日线: 跳过({e})")
+            _step(f"个股日线: 跳过({e})")
 
         # 11. 板块分布快照重算（「板块生态观察」描述性页签用）：紧随个股日线之后，
         # 用当天最新个股横截面重算 1% 分箱分布，原子写入持久卷。页面按文件 mtime
@@ -769,13 +794,13 @@ def main():
             from data.build_breadth_snapshot import refresh_live_snapshot
             bs = refresh_live_snapshot()
             if bs.get("ok"):
-                steps.append(
+                _step(
                     f"分布快照: ok({bs.get('sectors')}板块/{bs.get('days')}日/至{bs.get('end')})"
                 )
             else:
-                steps.append(f"分布快照: 跳过({bs.get('error')})")
+                _step(f"分布快照: 跳过({bs.get('error')})")
         except Exception as e:  # noqa: BLE001
-            steps.append(f"分布快照: 跳过({e})")
+            _step(f"分布快照: 跳过({e})")
 
         # 12. 朝闻天下文字摘要抓取（「新闻对账」页签用）：抓最近几期整期摘要
         # 落盘持久卷，页面只读文件、渲染零外网依赖；抓取失败时页面自动回退
@@ -784,13 +809,13 @@ def main():
             from data.fetch_zwtx_titles import refresh_live_titles
             zt = refresh_live_titles()
             if zt.get("ok"):
-                steps.append(
+                _step(
                     f"朝闻摘要: ok({zt.get('episodes')}期/{zt.get('dates')}天/至{zt.get('latest_date')})"
                 )
             else:
-                steps.append(f"朝闻摘要: 跳过({zt.get('error')})")
+                _step(f"朝闻摘要: 跳过({zt.get('error')})")
         except Exception as e:  # noqa: BLE001
-            steps.append(f"朝闻摘要: 跳过({e})")
+            _step(f"朝闻摘要: 跳过({e})")
 
         # 13. 九宫格状态快照预热：第 4 步更新 RS/趋势指标后 state_snapshot 因
         # 数据日期变化而失效，否则当晚第一个访问九宫格页面的人要现场全量重算
@@ -799,9 +824,9 @@ def main():
         try:
             from model.state_machine import StateMachine
             StateMachine().calc_all_sectors_state()
-            steps.append("状态快照预热: ok")
+            _step("状态快照预热: ok")
         except Exception as e:  # noqa: BLE001
-            steps.append(f"状态快照预热: 跳过({e})")
+            _step(f"状态快照预热: 跳过({e})")
     except Exception as e:
         run_status = "failed"
         run_error = str(e)
