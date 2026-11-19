@@ -119,6 +119,48 @@ class LoginTimingTest(unittest.TestCase):
         self.assertEqual(r["phases"][0]["seconds"], 0.5)
         self.assertEqual(r["phases"][0]["note"], "第二次")
 
+    def test_render_includes_pipeline_in_total(self):
+        """数据管线耗时必须并入明细表，且计入合计（2026-11-19 用户要求）。"""
+        self.lt.begin_login()
+        self.lt.record("账号密码校验", 0.05)
+        self.lt.record("恢复行情镜像", 2.21)
+        self.lt.record_pipeline(607.0, "13 步完成")
+        self.lt.finish_startup()
+        with mock.patch.dict(sys.modules, {"streamlit": self.st}):
+            self.lt.render_login_timing()
+        table = "\n".join(self.st.markdowns)
+        self.assertIn("更新全站数据", table, "明细表必须列出数据管线耗时")
+        self.assertIn("607.00", table, "数据管线 607 秒应出现在表中")
+        # 合计 = 0.05+2.21+607.00 = 609.26
+        self.assertIn("609.26", table, "合计必须包含数据管线耗时")
+        # 最慢项应是数据管线
+        caps = "\n".join(self.st.captions)
+        self.assertIn("更新全站数据", caps, "最慢项应指向数据管线")
+
+    def test_pipeline_survives_new_login_session(self):
+        """数据管线在登录前完成，新会话 begin_login 后仍应保留（30 分钟内）。"""
+        self.lt.begin_login()
+        self.lt.record_pipeline(607.0, "13 步完成")  # 登录前已完成
+        self.lt.begin_login()                        # 用户点登录，开新会话
+        self.lt.record("账号密码校验", 0.05)
+        r = self.lt.get_report()
+        self.assertIn("last_pipeline", r, "新会话应保留最近完成的数据管线耗时")
+        self.assertEqual(r["last_pipeline"]["seconds"], 607.0)
+
+    def test_stale_pipeline_not_kept(self):
+        """超过 30 分钟的旧管线记录不应带进新会话。"""
+        self.lt.begin_login()
+        self.lt.record_pipeline(607.0)
+        # 篡改 finished_ts 为 1 小时前
+        with open(self.lt.FILE, encoding="utf-8") as fh:
+            data = json.load(fh)
+        data["last_pipeline"]["finished_ts"] = __import__("time").time() - 4000
+        with open(self.lt.FILE, "w", encoding="utf-8") as fh:
+            json.dump(data, fh)
+        self.lt.begin_login()
+        r = self.lt.get_report()
+        self.assertNotIn("last_pipeline", r, "陈旧管线记录不应保留")
+
     def test_render_shows_each_step_and_total(self):
         self.lt.begin_login()
         self.lt.record("账号密码校验", 0.05)
@@ -172,6 +214,24 @@ class IntegrationTest(unittest.TestCase):
         for name in ("恢复行情镜像", "恢复个股日线种子包", "初始化行业清单", "补全持仓行业"):
             self.assertIn(f'record("{name}"', src, f"启动任务应给「{name}」埋点计时")
         self.assertIn("finish_startup", src, "启动任务结束应标记 finish_startup")
+
+    def test_pipeline_records_into_login_timing(self):
+        """数据管线结束必须调用 record_pipeline（否则明细表看不到 607 秒那项）。"""
+        with open(os.path.join(ROOT, "dashboard/app.py"), encoding="utf-8") as fh:
+            src = fh.read()
+        self.assertIn(
+            "record_pipeline", src,
+            "后台数据管线结束应把耗时记进登录明细（用户要求把更新数据时间列进去）",
+        )
+        self.assertIn("_record_pipe", src, "管线成功/失败分支都应记录耗时")
+
+    def test_render_merges_pipeline_into_table(self):
+        """渲染函数必须把 last_pipeline 并入表格显示。"""
+        path = os.path.join(ROOT, "dashboard/components/login_timing.py")
+        with open(path, encoding="utf-8") as fh:
+            src = fh.read()
+        self.assertIn("last_pipeline", src, "渲染逻辑应处理数据管线独立字段")
+        self.assertIn("更新全站数据", src, "表格应显示数据管线这一行")
 
     def test_main_page_renders_timing(self):
         with open(os.path.join(ROOT, "dashboard/app.py"), encoding="utf-8") as fh:

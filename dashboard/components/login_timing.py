@@ -13,6 +13,12 @@
 3. 恢复个股日线种子包（第 2 步）
 4. 初始化行业清单（第 3 步）
 5. 补全持仓行业（第 4 步）
+6. 更新全站数据（13 步数据管线，后台长任务，可能耗时十几分钟）
+
+数据管线特殊之处（2026-11-19 用户要求纳入）：它是登录后自动触发的后台任务，
+耗时远大于其它步骤，且可能在 begin_login 之前就已开始或完成。故单独存在
+last_pipeline 字段，begin_login 会保留最近 30 分钟内完成的记录，
+避免登录会话清空时丢失。
 
 设计要点
 --------
@@ -82,9 +88,49 @@ def _new_state() -> Dict[str, Any]:
 
 
 def begin_login() -> None:
-    """点「登录」时调用：开启新一轮计时会话，清空上一次的记录。"""
+    """点「登录」时调用：开启新一轮计时会话，清空上一次的记录。
+
+    但保留最近 30 分钟内完成的**数据管线耗时**（last_pipeline）——
+    数据管线是后台长任务（可达十几分钟），常在本轮登录前就已完成，
+    若一并清掉，用户就看不到这个最大的耗时项（2026-11-19 用户反馈）。
+    """
     with _LOCK:
-        _write(_new_state())
+        old = _read()
+        new = _new_state()
+        lp = old.get("last_pipeline")
+        if isinstance(lp, dict):
+            try:
+                if time.time() - float(lp.get("finished_ts", 0)) < 1800:
+                    new["last_pipeline"] = lp
+            except (TypeError, ValueError):
+                pass
+        _write(new)
+
+
+def record_pipeline(seconds: float, note: str = "") -> None:
+    """记录「更新全站数据（13 步）」耗时（后台数据管线结束时调用）。
+
+    存在独立字段 last_pipeline 而非 phases，因为：
+      * 数据管线与登录会话解耦，可能在 begin_login 之前就完成；
+      * 独立字段让 begin_login 能选择性保留（见上）。
+
+    用 finished_ts 标记完成时刻，供页面判断是否属于「最近这次」。
+    """
+    try:
+        secs = round(float(seconds), 3)
+    except (TypeError, ValueError):
+        secs = 0.0
+    with _LOCK:
+        state = _read()
+        if not state or state.get("pid") != os.getpid():
+            state = _new_state()
+        state["last_pipeline"] = {
+            "seconds": max(0.0, secs),
+            "note": str(note)[:120],
+            "finished_ts": time.time(),
+            "finished_at": _now_iso(),
+        }
+        _write(state)
 
 
 def record(name: str, seconds: float, note: str = "") -> None:
@@ -158,7 +204,16 @@ def render_login_timing(container=None, expanded: bool = True) -> None:
     import streamlit as st
 
     report = get_report()
-    phases: List[Dict[str, Any]] = report.get("phases", []) if report else []
+    phases: List[Dict[str, Any]] = list(report.get("phases", [])) if report else []
+    # 并入数据管线耗时（后台长任务，单独字段存储）——放在列表首位，
+    # 因为它是登录后自动触发、通常耗时最长的一项。
+    lp = report.get("last_pipeline") if report else None
+    if isinstance(lp, dict) and float(lp.get("seconds", 0)) > 0:
+        phases.insert(0, {
+            "name": "更新全站数据（13步）",
+            "seconds": float(lp.get("seconds", 0)),
+            "note": lp.get("note") or "后台自动",
+        })
     if not phases:
         return
 

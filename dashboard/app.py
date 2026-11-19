@@ -170,6 +170,7 @@ def _background_pipeline_run():
     """后台线程入口：执行完整数据管线，实时更新进度文件。"""
     _lower_thread_priority()   # 低优先级跑管线，避免 2vCPU 下页面被饿死
     from dashboard.components.runtime_status import status_begin, status_end, status_step
+    _pipe_t0 = time.time()   # 管线真实起始时刻，结束时记入登录耗时明细
     status_begin(
         "正在更新全站数据（13 个步骤）",
         steps=["板块行情", "基准指数", "RS/横截面指标", "价格趋势", "资金流",
@@ -177,6 +178,18 @@ def _background_pipeline_run():
                "个股日线补齐", "周期索引重建", "分布快照重算", "板块生态预热"],
         source="pipeline",
     )
+    try:
+        from dashboard.components.login_timing import record_pipeline
+    except Exception:  # noqa: BLE001
+        record_pipeline = None
+
+    def _record_pipe(note):
+        if record_pipeline is None:
+            return
+        try:
+            record_pipeline(time.time() - _pipe_t0, note)
+        except Exception:  # noqa: BLE001
+            pass
     try:
         _save_progress({
             "status": "running",
@@ -197,6 +210,7 @@ def _background_pipeline_run():
             state["current_step"] = "管线执行完成"
             _save_progress(state)
             status_end("全部步骤完成")
+            _record_pipe("13 步完成")
         finally:
             logging.getLogger().removeHandler(handler)
     except Exception as e:
@@ -207,6 +221,7 @@ def _background_pipeline_run():
         state["error"] = f"{e}\n{traceback.format_exc()[-1500:]}"
         _save_progress(state)
         status_end(f"失败：{e}", ok=False)
+        _record_pipe("失败")
 
 
 # ============================================================

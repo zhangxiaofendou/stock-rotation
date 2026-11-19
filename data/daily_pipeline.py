@@ -206,18 +206,48 @@ def _max_date_in_dir(d: str, col: str = "date"):
     return mx
 
 
+def _oldest_last_date_in_dir(d: str, col: str = "date"):
+    """返回目录下各 parquet「最新日期」中最早的那个；目录为空/无文件返回 None。
+
+    每个板块文件都含整段历史，故不能用文件内最小日期（永远是建仓初期），
+    而应：先对每个文件取其最新日期(max)，再在这些最新日期里取最小值(min)。
+    该值代表「最滞后那个板块的最新日期」，是幂等守卫的正确判据。
+    """
+    if not os.path.isdir(d):
+        return None
+    files = [f for f in os.listdir(d) if f.endswith(".parquet")]
+    if not files:
+        return None
+    oldest_last = None
+    for f in files:
+        try:
+            s = pd.read_parquet(os.path.join(d, f), columns=[col])[col]
+            cur = pd.to_datetime(s).max()  # 该板块文件的最新日期
+            if oldest_last is None or cur < oldest_last:
+                oldest_last = cur
+        except Exception:
+            continue
+    return oldest_last
+
+
 def data_is_current(target: str) -> bool:
     """
     判断本地数据是否已更新到目标交易日收盘。
 
-    同时检查趋势(trend)与 RS 两个最终产物目录的最新日期——只有两者都
-    ≥ 目标交易日，才认为整条管线已成功完成，可安全幂等跳过。任一步骤
-    （行情/基准/RS/趋势）失败导致产物滞后，都返回 False 触发补跑。
+    同时检查趋势(trend)与 RS 两个最终产物目录——只有两个目录内**每一个**
+    产物文件的最新日期都 ≥ 目标交易日（即「最滞后板块」也已覆盖目标日），
+    才认为整条管线已成功完成，可安全幂等跳过。任一步骤（行情/基准/RS/趋势）
+    失败导致**任何一个板块**滞后，都返回 False 触发补跑。
+
+    2026-11-19 修复：旧实现取目录内所有日期的最大值，少数板块(14/90)超前到
+    目标日就会把最大值抬到目标日，掩盖多数板块(75/90)滞后，误判「已最新」
+    而幂等跳过，滞后永远补不上。改用「最滞后板块的最新日期」后，任何一个
+    滞后板块都会触发补跑。
     """
     trend_dir = TREND_DIR
     rs_dir = os.path.join(str(PARQUET_DIR), "indicators", "rs")
-    mt = _max_date_in_dir(trend_dir)
-    mr = _max_date_in_dir(rs_dir)
+    mt = _oldest_last_date_in_dir(trend_dir)
+    mr = _oldest_last_date_in_dir(rs_dir)
     if mt is None or mr is None:
         return False
     return mt.strftime("%Y-%m-%d") >= target and mr.strftime("%Y-%m-%d") >= target
