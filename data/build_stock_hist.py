@@ -238,6 +238,63 @@ def reference_date() -> str:
         return ""
 
 
+_STOCK_STALE_CACHE = {}   # {(target, sample): (ts, result)}  进程内 5 分钟缓存
+
+
+def stock_hist_is_stale(target: str = "", sample: int = 30, stale_ratio: float = 0.5) -> tuple:
+    """抽样判断个股日线是否整体落后于目标交易日（只读、低成本）。
+
+    背景（2026-11-19）：自动刷新判定此前只看 freshness 表里的板块K线日期
+    （随仓库镜像同步，总是最新），掩盖了个股日线停在种子包旧日期的事实 →
+    管线从不触发，快照/账本跟着旧。本函数把个股日线的新鲜度纳入判定。
+
+    返回 ``(is_stale: bool, ratio: float)``：ratio = 抽样中「最新日期 < target」的比例。
+    ratio >= stale_ratio 判为陈旧。target 为空时取 reference_date()。
+    文件数不足 sample 时全量检查；无个股文件返回 (True, 1.0)（缺失即陈旧）。
+    """
+    try:
+        target = str(target or reference_date() or "")[:10]
+        # 进程内缓存 5 分钟：AppTest/多会话每次 rerun 都会调本函数，
+        # 读 40 个 parquet 会显著拖慢页面（实测 8 页签自检 42s→109s）。
+        # 陈旧判定结果 5 分钟内不会变化，缓存安全。
+        ck = (target, sample, stale_ratio)
+        cached = _STOCK_STALE_CACHE.get(ck)
+        if cached and (time.time() - cached[0]) < 300:
+            return cached[1]
+        stock_dir = Path(PARQUET_DIR) / "stock_hist"
+        files = list(stock_dir.glob("*.parquet")) if stock_dir.is_dir() else []
+        if not files:
+            return True, 1.0
+        if not target:
+            return False, 0.0  # 无法判定目标日时保守不触发（避免误刷）
+        # 固定步长抽样，覆盖整个目录而非只看前几只（种子包按代码排序，
+        # 前几只可能恰好都是同一批更新的）
+        n = min(sample, len(files))
+        step = max(1, len(files) // n)
+        picks = files[::step][:n]
+        behind = 0
+        checked = 0
+        for f in picks:
+            try:
+                df = pd.read_parquet(f, columns=["date"])
+                if df.empty:
+                    continue
+                last = str(df["date"].max())[:10]
+                checked += 1
+                if last < target:
+                    behind += 1
+            except Exception:  # noqa: BLE001
+                continue
+        if checked == 0:
+            return True, 1.0
+        ratio = behind / checked
+        result = (ratio >= stale_ratio, round(ratio, 3))
+        _STOCK_STALE_CACHE[ck] = (time.time(), result)
+        return result
+    except Exception:  # noqa: BLE001
+        return False, 0.0  # 判定失败保守不触发，绝不因自检逻辑阻断页面
+
+
 def _normalize(df: pd.DataFrame) -> pd.DataFrame:
     """统一列名为英文并只保留核心列（上游可能返回中文列）。"""
     if df is None or df.empty:

@@ -51,6 +51,8 @@ MIN_STOCKS = 3000           # 与 app.FULL_MARKET_MIN_STOCKS 保持一致
 _ZIP_STOCK_PREFIX = "stock_hist/"
 _ZIP_INDEX = "stock_cycles.parquet"
 _ZIP_NAMES = "stock_names.json"
+_ZIP_MANIFEST = "seed_manifest.json"      # 种子包数据版本（打包时刻+数据末日）
+_LOCAL_MANIFEST = "seed_applied_manifest.json"  # 持久卷已应用的种子包版本（PERSIST_DIR 下）
 
 
 def _part_path(idx: int, base_dir: Path = None) -> Path:
@@ -63,6 +65,38 @@ def _iter_seed_parts():
     if not parts and SEED_ZIP.exists():
         parts = [SEED_ZIP]
     return parts
+
+
+def _seed_manifest(parts: list) -> dict:
+    """读种子包第一卷的 manifest（generated_at/data_end）；旧包无 manifest 返回 {}。"""
+    try:
+        with zipfile.ZipFile(parts[0], "r") as z:
+            if _ZIP_MANIFEST in z.namelist():
+                return json.loads(z.read(_ZIP_MANIFEST).decode("utf-8"))
+    except Exception:  # noqa: BLE001
+        pass
+    return {}
+
+
+def _persist_manifest_path() -> Path:
+    return Path(PERSIST_DIR) / _LOCAL_MANIFEST
+
+
+def _read_applied_manifest() -> dict:
+    try:
+        p = _persist_manifest_path()
+        return json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _write_applied_manifest(m: dict) -> None:
+    try:
+        p = _persist_manifest_path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(m, ensure_ascii=False), encoding="utf-8")
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def build_seed_zip(dest_dir: Path = None) -> dict:
@@ -88,14 +122,32 @@ def build_seed_zip(dest_dir: Path = None) -> dict:
     files = sorted(src_dir.glob("*.parquet")) if src_dir.is_dir() else []
     idx_file = Path(PARQUET_DIR) / "cache" / "stock_cycles.parquet"
     names_file = Path(PERSIST_DIR) / _ZIP_NAMES
+    # 计算种子包数据末日（抽样，供恢复端判断"持久卷是否比种子包旧"）
+    import datetime as _dt
+    data_end = ""
+    try:
+        probe = files[::max(1, len(files) // 40)][:40]
+        for pf in probe:
+            d = pd.read_parquet(pf, columns=["date"])
+            if not d.empty:
+                data_end = max(data_end, str(d["date"].max())[:10])
+    except Exception:  # noqa: BLE001
+        pass
+    manifest = json.dumps({
+        "generated_at": _dt.datetime.now().isoformat(timespec="seconds"),
+        "data_end": data_end,
+        "stocks": len(files),
+    }, ensure_ascii=False).encode("utf-8")
+
     stats = {"stocks": 0, "index": False, "names": False,
-             "parts": [], "bytes": 0, "dir": str(dest_dir)}
+             "parts": [], "bytes": 0, "dir": str(dest_dir), "data_end": data_end}
 
     part_idx, buf, zf, in_part = 1, io.BytesIO(), None, 0
 
     def _open():
         z = zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6)
         if part_idx == 1:                       # 元数据只放第一卷
+            z.writestr(_ZIP_MANIFEST, manifest)
             if idx_file.exists():
                 z.write(idx_file, _ZIP_INDEX)
                 stats["index"] = True
@@ -172,6 +224,30 @@ def restore_seed_if_needed(force: bool = False) -> dict:
         idx_path = Path(PARQUET_DIR) / "cache" / "stock_cycles.parquet"
         names_path = Path(PERSIST_DIR) / _ZIP_NAMES
         need_stocks = force or existing < MIN_STOCKS
+
+        # 2026-11-19 根因修复：种子包自带 manifest（generated_at/data_end）。
+        # 云端持久卷的旧个股文件（如种子包初版的 11-06 数据）此前因「绝不覆盖」
+        # 永远不被更新，导致快照/账本跟着旧。现改为：当持久卷个股整体落后于
+        # 种子包 data_end，且种子包版本比"已应用版本"新时，允许整体覆盖一次。
+        # 保护：仅当持久卷确实整体落后才覆盖，避免降级云端更新的数据。
+        overwrite = False
+        seed_m = _seed_manifest(parts)
+        if seed_m and not force:
+            applied = _read_applied_manifest()
+            seed_gen = str(seed_m.get("generated_at") or "")
+            applied_gen = str(applied.get("generated_at") or "")
+            seed_end = str(seed_m.get("data_end") or "")
+            if seed_gen > applied_gen and seed_end:
+                try:
+                    from data.build_stock_hist import stock_hist_is_stale
+                    pv_stale, _ = stock_hist_is_stale(seed_end, sample=40)
+                    if pv_stale:
+                        overwrite = True
+                        need_stocks = True
+                        logger.info("种子包(%s)比持久卷新，整体覆盖旧个股文件", seed_end)
+                except Exception:  # noqa: BLE001
+                    pass
+
         # 2026-11-15 根因修复：云端持久卷可能残留「只含部分股票」的旧周期索引
         # （11-11 前云端自己抓的），个股补齐后旧索引不刷新 → 页面「已扫描 0/40」。
         # 索引缺失**或明显过时**（行数远小于缓存文件数）时，用种子包里的
@@ -195,7 +271,7 @@ def restore_seed_if_needed(force: bool = False) -> dict:
                         if not need_stocks:
                             continue
                         target = stock_dir / name[len(_ZIP_STOCK_PREFIX):]
-                        if target.exists():     # 绝不覆盖云端已有的（可能更新）
+                        if target.exists() and not overwrite:  # 默认绝不覆盖云端已有的
                             continue
                         target.write_bytes(z.read(name))
                         result["restored"] += 1
@@ -212,6 +288,10 @@ def restore_seed_if_needed(force: bool = False) -> dict:
             result["parts"] += 1
 
         result["total"] = sum(1 for _ in stock_dir.glob("*.parquet"))
+        # 版本标记：本轮确实释放/覆盖过，就记录已应用的种子包版本，
+        # 避免每次启动都重复覆盖（幂等）。
+        if seed_m and (result["restored"] or result["index"] or result["names"]):
+            _write_applied_manifest(seed_m)
         # 幂等：本轮没有实际释放任何东西就返回 skip
         if result["restored"] or result["index"] or result["names"]:
             result["status"] = "ok"

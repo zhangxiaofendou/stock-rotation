@@ -31,10 +31,34 @@ class TabRenderTest(unittest.TestCase):
     def setUpClass(cls):
         from streamlit.testing.v1 import AppTest
         cls.AppTest = AppTest
+        # 测试隔离：写入"种子包已应用"标记，避免每次 AppTest run 触发
+        # restore_seed_if_needed 的版本覆盖（覆盖 5600+ 文件会让每个 tab 耗时 90s）。
+        # 渲染自检只关心页面能正常渲染，不关心数据恢复。
+        try:
+            import sys as _sys
+            from pathlib import Path as _Path
+            import json as _json
+            _root = _Path(__file__).resolve().parent.parent
+            _sys.path.insert(0, str(_root))
+            from config.settings import PERSIST_DIR
+            from data.seed_stock_data import _seed_manifest, _iter_seed_parts, _write_applied_manifest
+            parts = _iter_seed_parts()
+            if parts:
+                m = _seed_manifest(parts)
+                if m:
+                    _write_applied_manifest(m)
+        except Exception:
+            pass
 
     def _run_tab(self, tab):
         at = self.AppTest.from_file("dashboard/app.py", default_timeout=90)
         at.session_state["auth_user"] = "selfcheck"
+        # 关键：跳过后台启动任务。每个 tab 新建 AppTest 都是新 session，
+        # 不注入 _startup_bg_done 会每次触发 _startup_background_tasks
+        # （含快照重算 75s + 种子检查 + 个股补齐）→ 8 tab 要跑十几分钟。
+        # 本自检只验证「页面能否正常渲染」，后台数据准备由各自自检覆盖。
+        at.session_state["_startup_bg_done"] = True
+        at.session_state["_stale_check_at"] = __import__("time").time()
         # persistent_radio/persistent_tabs 都先读 session_state 缓存；
         # 直接注入缓存键比 query_params 更可靠（AppTest 下 query_params.get 返回 str 非 list）
         at.session_state["page"] = "板块生态观察"

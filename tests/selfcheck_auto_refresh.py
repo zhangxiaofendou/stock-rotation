@@ -35,7 +35,7 @@ class _FakeThread:
 
 
 def _run(local_date, target="2026-10-31", running=False, current=True,
-         now_offset=0.0, sess=None):
+         now_offset=0.0, sess=None, stock_stale=(False, 0.0)):
     """构造环境执行 _maybe_auto_refresh_on_stale，返回后台管线被调用次数。"""
     calls = {"n": 0}
 
@@ -51,7 +51,8 @@ def _run(local_date, target="2026-10-31", running=False, current=True,
          mock.patch.object(app, "st") as mst, \
          mock.patch.object(app, "time") as mtime, \
          mock.patch("data.daily_pipeline.latest_trading_day", return_value=target), \
-         mock.patch("data.daily_pipeline.data_is_current", return_value=current):
+         mock.patch("data.daily_pipeline.data_is_current", return_value=current), \
+         mock.patch("data.build_stock_hist.stock_hist_is_stale", return_value=stock_stale):
         mt.Thread.side_effect = lambda target=None, daemon=None: _FakeThread(target, daemon)
         mst.session_state = fake_ss
         # now() 用于 6 小时节流；now_offset 控制距上次触发的秒数
@@ -92,6 +93,26 @@ check("超6小时节流后再次触发", n1 == 1 and n2 == 1, f"n1={n1}, n2={n2}
 #    （这里不 mock get_latest_source_date，证明新逻辑根本不依赖它）
 n, _ = _run("2026-08-24", target="2026-10-31", current=False)
 check("不依赖数据源联网即可触发(根治旧bug)", n == 1, f"calls={n}")
+
+# 8) 2026-11-19 关键回归：freshness 显示最新(板块K线随镜像同步)，但个股日线
+#    抽样 80% 落后 → 必须触发管线（旧逻辑只看 freshness 会漏判 → 数据永久停在种子包日期）
+n, _ = _run("2026-10-31", target="2026-10-31", current=True,
+            stock_stale=(True, 0.8))
+check("freshness最新但个股日线落后 → 仍触发(根治快照陈旧)", n == 1, f"calls={n}")
+
+# 9) freshness 最新且个股日线也最新 → 不触发（避免无效重刷）
+n, _ = _run("2026-10-31", target="2026-10-31", current=True,
+            stock_stale=(False, 0.1))
+check("freshness与个股均最新 → 不触发", n == 0, f"calls={n}")
+
+# 10) stock_hist_is_stale 单元：阈值判定（供上面集成测试的可信度）
+from data.build_stock_hist import stock_hist_is_stale as _sis
+# 用一个极早的 target：几乎所有个股都应"不落后"→ 判新鲜
+old = _sis("2000-01-01", sample=10)
+check("个股判定：极早target判新鲜", old == (False, 0.0), f"got={old}")
+# 用极晚的 target：所有个股都落后 → 判陈旧
+future = _sis("2099-01-01", sample=10)
+check("个股判定：极晚target判陈旧", future[0] is True, f"got={future}")
 
 
 passed = sum(1 for _, ok, _ in results if ok)

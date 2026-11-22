@@ -445,11 +445,25 @@ def _maybe_auto_refresh_on_stale():
         if not target:
             return
 
-        # 2) 本地数据最新日期
+        # 2) 本地数据最新日期（板块K线/RS/趋势，随仓库镜像同步，通常总是最新）
         local, _ = get_local_data_status()
 
         # 3) 是否过期：本地落后 或 底层产物未达 target
         stale = (not local) or (local < target) or (not data_is_current(target))
+
+        # 3b) 2026-11-19 关键修复：freshness 里的板块K线随镜像同步总是最新，
+        # 会掩盖「个股日线停在种子包旧日期」——抽样检查个股日线是否整体落后，
+        # 若落后也必须触发管线补齐（快照/账本都由个股日线派生，跟着旧）。
+        stock_stale, stock_ratio = (False, 0.0)
+        if not stale:
+            try:
+                from data.build_stock_hist import stock_hist_is_stale
+                stock_stale, stock_ratio = stock_hist_is_stale(target)
+                if stock_stale:
+                    logger.info("个股日线抽样落后占比 %.0f%%，纳入过期判定", stock_ratio * 100)
+                    stale = True
+            except Exception:  # noqa: BLE001
+                pass
 
         if not stale:
             # 已是最新：清掉节流标记，便于未来真正落后时再触发
@@ -465,8 +479,8 @@ def _maybe_auto_refresh_on_stale():
 
         st.session_state["_auto_refresh_done"] = True
         st.session_state["_auto_refresh_at"] = now_ts
-        logger.info(f"检测到本地数据过期(local={local}, target={target})，"
-                    f"自动触发后台管线刷新")
+        logger.info(f"检测到本地数据过期(local={local}, target={target}, "
+                    f"个股落后占比={stock_ratio:.0%})，自动触发后台管线刷新")
         threading.Thread(target=_background_pipeline_run, daemon=True).start()
     except Exception:
         logger.warning("启动自动刷新判断失败", exc_info=True)

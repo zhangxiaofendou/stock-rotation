@@ -75,6 +75,7 @@ SUITES = [
     ("生态观察8页签真机渲染自查", "tests/selfcheck_signal_perf_tabs.py"),
     ("新闻摘要自动保鲜", "tests/selfcheck_news_auto_refresh.py"),
     ("分布快照自动保鲜", "tests/selfcheck_breadth_autofresh.py"),
+    ("种子包数据版本覆盖", "tests/selfcheck_seed_version.py"),
     ("本地账本→云库合并同步", "tests/selfcheck_ledger_sync.py"),
 ]
 
