@@ -115,6 +115,21 @@ class TabRenderTest(unittest.TestCase):
         self.assertNotIn('"信号事件同步: ok"', pipe)
         self.assertNotIn('"信号表现补全: ok"', pipe)
 
+    def test_strategy_research_removed(self):
+        """防假绿：策略研究页已从导航和路由移除（2026-11-22 用户要求）。"""
+        app_src = open(os.path.join(ROOT, "dashboard/app.py"),
+                       encoding="utf-8").read()
+        import re as _re
+        # 导航列表可能夹着注释行，直接找含"市场温度计"的列表行提取
+        nav_line = next((ln for ln in app_src.splitlines()
+                         if "市场温度计" in ln and "[" in ln), "")
+        self.assertTrue(nav_line, "未找到导航列表行")
+        self.assertNotIn("策略研究", nav_line, "导航仍含策略研究")
+        self.assertNotIn('elif page == "策略研究"', app_src, "路由仍含策略研究")
+        self.assertFalse(
+            os.path.exists(os.path.join(ROOT, "dashboard/views/strategy_research.py")),
+            "strategy_research.py 仍存在")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

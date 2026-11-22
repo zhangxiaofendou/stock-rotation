@@ -1027,7 +1027,8 @@ def main():
         from dashboard.components.nav_state import persistent_radio
         page = persistent_radio(
             "page",
-            ["市场温度计", "板块轮动监控", "持仓管理", "板块生态观察", "策略研究", "盘后报告"],
+            # 2026-11-22 用户要求移除「策略研究」页面
+            ["市场温度计", "板块轮动监控", "持仓管理", "板块生态观察", "盘后报告"],
             label="导航菜单",
             default="持仓管理",
         )
@@ -1182,9 +1183,6 @@ def main():
     elif page in ("板块生态观察", "信号绩效"):
         # 「信号绩效」保留兼容：旧书签 / 旧 URL query 参数仍可打开合并后的页面
         from dashboard.views.signal_perf import render
-        render()
-    elif page == "策略研究":
-        from dashboard.views.strategy_research import render
         render()
     elif page == "盘后报告":
         from dashboard.views.reports import render
