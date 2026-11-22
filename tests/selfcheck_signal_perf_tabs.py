@@ -1,18 +1,16 @@
 """
-自检：板块生态观察 8 个页签真机渲染自查（2026-11-19）
+自检：板块生态观察 4 个页签真机渲染自查（2026-11-22）
 ====================================================
-用户要求「这些页签都自查一下」。逐个切换 8 个页签，用 streamlit AppTest 真机渲染，
-断言每个页签都 0 异常，并检查数据新鲜度标注存在。
+逐个切换页签，用 streamlit AppTest 真机渲染，断言每个页签 0 异常。
 
-8 个页签：新闻对账 / 分布热力 / 形态轨迹 / 形态迁移 / 绩效总览 / 路径分析 / 信号明细 / 失效预警
+2026-11-22 用户要求：移除 4 个账本页签（绩效总览/路径分析/信号明细/失效预警）
+及对应每日更新步骤。现仅剩 4 个不依赖账本的页签。
 
 验证点：
 1. 每个页签切换后 AppTest 异常数为 0
 2. 3 个描述页签（分布热力/形态轨迹/形态迁移）显示「数据快照」口径头
-3. 4 个账本领页签（绩效总览/路径分析/信号明细/失效预警）在账本为空时能降级提示，
-   有数据时正常渲染（用真实本地账本）
-4. 新闻对账页签正常渲染
-5. 数据新鲜度：描述页签标注了 generated_at / snapshot_end，不含硬编码旧日期当"最新"
+3. 新闻对账页签正常渲染
+4. 防假绿：4 个账本页签必须从 tabs 列表和源码分发中消失
 """
 import os
 import sys
@@ -21,9 +19,9 @@ import unittest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-TABS = ["新闻对账", "分布热力", "形态轨迹", "形态迁移",
-        "绩效总览", "路径分析", "信号明细", "失效预警"]
+TABS = ["新闻对账", "分布热力", "形态轨迹", "形态迁移"]
 DESCRIPTIVE = {"分布热力", "形态轨迹", "形态迁移"}
+REMOVED = ["绩效总览", "路径分析", "信号明细", "失效预警"]
 
 
 class TabRenderTest(unittest.TestCase):
@@ -87,11 +85,35 @@ class TabRenderTest(unittest.TestCase):
                               f"页签「{tab}」应显示免责声明")
 
     def test_tab_list_matches_source(self):
-        """防假绿：页签清单必须与源码一致，避免漏测某个页签。"""
+        """防假绿：保留页签在源码中；4 个账本页签必须从分发中消失。"""
         src = open(os.path.join(ROOT, "dashboard/views/signal_perf.py"),
                    encoding="utf-8").read()
         for tab in TABS:
             self.assertIn('"%s"' % tab, src, f"源码缺少页签「{tab}」")
+        # 账本页签不得在 tabs 列表或分发判断里（注释提及不算）
+        import re
+        m = re.search(r"tabs\s*=\s*\[([^\]]*)\]", src)
+        active_tabs = m.group(1) if m else ""
+        for tab in REMOVED:
+            self.assertNotIn('"%s"' % tab, active_tabs,
+                             f"账本页签「{tab}」仍在 tabs 列表")
+        dispatch = [ln for ln in src.splitlines()
+                    if re.search(r'active\s*==\s*"(绩效总览|路径分析|信号明细|失效预警)"', ln)]
+        self.assertEqual(dispatch, [], f"仍有账本页签分发: {dispatch[:1]}")
+
+    def test_pipeline_no_longer_updates_ledger(self):
+        """防假绿：管线不得再调用已删除的两步（否则每天仍白等45秒）。"""
+        pipe = open(os.path.join(ROOT, "data/daily_pipeline.py"),
+                    encoding="utf-8").read()
+        import re as _re
+        # 真调用形如 sync_signal_events() / enrich_signal_performance()（排除注释）
+        for fn in ("sync_signal_events", "enrich_signal_performance"):
+            calls = [ln for ln in pipe.splitlines()
+                     if _re.search(r"(?<!def )\b%s\s*\(" % fn, ln)
+                     and not ln.strip().startswith("#")]
+            self.assertEqual(calls, [], f"管线仍调用 {fn}: {calls[:1]}")
+        self.assertNotIn('"信号事件同步: ok"', pipe)
+        self.assertNotIn('"信号表现补全: ok"', pipe)
 
 
 if __name__ == "__main__":

@@ -44,7 +44,6 @@ from data.freshness import DataFreshness  # noqa: E402
 from data.daily_update import update_benchmarks as refresh_benchmarks  # noqa: E402
 from indicators.price_trend import PriceTrend  # noqa: E402
 from model.state_machine import StateMachine  # noqa: E402
-from model.signal_ledger import SignalEventLedger  # noqa: E402
 
 logger = get_logger(__name__)
 
@@ -331,41 +330,9 @@ def recompute_trends():
     logger.info(f"趋势重算完成: 成功 {ok}, 失败 {err}")
 
 
-def sync_signal_events():
-    """将重算后的状态序列同步到共享信号事件账本。"""
-    parquet = ParquetStore()
-    sqlite = SQLiteStore()
-    # 元数据表可能为空（新环境/云端），先确保 sectors 存在，避免外键约束失败
-    sqlite.ensure_sectors()
-    ledger = SignalEventLedger(sqlite, StateMachine(parquet, sqlite))
-    summary = ledger.sync()
-    logger.info(
-        "信号事件同步完成：板块 %s，事件 %s，失败 %s",
-        summary["processed_sectors"],
-        summary["written_events"],
-        len(summary["failed_sectors"]),
-    )
-    return summary
-
-
-def enrich_signal_performance():
-    """补齐最近窗口内信号事件的后续表现，供信号绩效/失效预警/历史回放复用。
-
-    采用增量模式（默认仅处理最近 400 个交易日之后发生的事件），因为更早
-    事件的 T+20 表现已固定且不会变化；增量模式使每日管线开销可控。
-    首次上线或口径升级需全量历史时，单独运行 `python -m signal_tracker.tracker`。
-    """
-    try:
-        from signal_tracker.tracker import SignalTracker
-        since = (datetime.now() - timedelta(days=400)).strftime("%Y-%m-%d")
-        tracker = SignalTracker()
-        summary = tracker.enrich_events(since_date=since)
-        logger.info(
-            "信号后续表现补全完成：评估 %s，写入 %s，跳过 %s，失败 %s",
-            summary["evaluated"], summary["written"], summary["skipped"], len(summary["failed_sectors"]),
-        )
-    except Exception as e:
-        logger.error(f"信号后续表现补全失败: {e}")
+# 2026-11-22 用户要求移除信号账本更新：原 sync_signal_events() /
+# enrich_signal_performance() 两个函数及其管线调用均已删除。
+# 信号事件/表现账本不再每日更新；相关网页页签也一并移除。
 
 
 def enrich_fund_flow(target: str):
@@ -645,17 +612,8 @@ def main():
                 "SELECT date FROM sector_divergence ORDER BY date DESC LIMIT 1",
                 "SELECT COUNT(*) FROM sector_divergence",
             )
-            # 即便行情和指标已是最新，也同步账本：首次上线、状态规则升级后可补齐历史事件。
-            sync_signal_events()
-            _record_sqlite_freshness(
-                "signal_events",
-                "SELECT event_date FROM signal_events ORDER BY event_date DESC LIMIT 1",
-                "SELECT COUNT(*) FROM signal_events",
-            )
-            _step("信号事件同步: ok")
-            # 同步账本后增量补全信号后续表现，保证绩效数据不滞后。
-            enrich_signal_performance()
-            _step("信号表现补全: ok")
+            # 2026-11-22 用户要求：信号事件同步/表现补全两步已从管线移除
+            # （对应网页「信号绩效」4 个账本页签亦一并移除）。账本不再每日更新。
             # 管线末尾生成当日盘后报告（含通知）
             generate_daily_report()
             _step("盘后报告: ok")
@@ -726,17 +684,8 @@ def main():
                 _step("确认因子: ok")
             except Exception as e:
                 _step(f"确认因子: 跳过({e})")
-            # 5. 状态已经按最新指标重算，固化发生变化的状态事件供绩效/回放/报告复用。
-            sync_signal_events()
-            _record_sqlite_freshness(
-                "signal_events",
-                "SELECT event_date FROM signal_events ORDER BY event_date DESC LIMIT 1",
-                "SELECT COUNT(*) FROM signal_events",
-            )
-            _step("信号事件同步: ok")
-            # 6. 补齐最近窗口信号事件的后续实际表现（T+5/T+20 收益、成败判定）。
-            enrich_signal_performance()
-            _step("信号表现补全: ok")
+            # 2026-11-22 用户要求：信号事件同步(原步骤5)/表现补全(原步骤6)已移除。
+            # 账本不再每日更新，对应网页「信号绩效」4 个账本页签亦一并移除。
             # 7. 管线末尾生成当日盘后报告（含通知）
             generate_daily_report()
             _step("盘后报告: ok")

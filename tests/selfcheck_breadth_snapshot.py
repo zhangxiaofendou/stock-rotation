@@ -146,9 +146,17 @@ def main():
 
     # ---- 5 页面源码 ----
     page = (ROOT / "dashboard" / "views" / "signal_perf.py").read_text(encoding="utf-8")
-    for t in ["分布热力", "形态轨迹", "形态迁移",
-              "绩效总览", "路径分析", "信号明细", "失效预警"]:
+    for t in ["新闻对账", "分布热力", "形态轨迹", "形态迁移"]:
         ck(f'"{t}"' in page, "页面含页签 %s" % t)
+    # 2026-11-22：4 个账本页签已移除。解析 tabs 实际列表 + 检查分发判断。
+    import re as _re
+    m = _re.search(r"tabs\s*=\s*\[([^\]]*)\]", page)
+    active_tabs = m.group(1) if m else ""
+    dispatch = [ln for ln in page.splitlines()
+                if _re.search(r'active\s*==\s*"(绩效总览|路径分析|信号明细|失效预警)"', ln)]
+    for t in ["绩效总览", "路径分析", "信号明细", "失效预警"]:
+        ck(f'"{t}"' not in active_tabs, "账本页签 %s 不在 tabs 列表" % t)
+    ck(not dispatch, "无账本页签分发判断")
     ck("板块生态观察" in page, "页面标题已改名")
     ck("不排序、不打分" in page, "页面声明不排序不打分")
     app = (ROOT / "dashboard" / "app.py").read_text(encoding="utf-8")
