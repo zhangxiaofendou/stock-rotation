@@ -248,6 +248,17 @@ def render():
     tabs = ["新闻对账", "分布热力", "形态轨迹", "形态迁移"]
     active = persistent_tabs("signal_perf_tab", tabs)
 
+    # 页签访问埋点（2026-11-22）：每会话每页签只记一次
+    try:
+        from dashboard.components.page_visit_tracker import record_visit as _pv
+        _seen = st.session_state.setdefault("_pv_seen", set())
+        _key = "板块生态观察/" + active
+        if _key not in _seen:
+            _seen.add(_key)
+            _pv(_key)
+    except Exception:  # noqa: BLE001
+        pass
+
     if active == "新闻对账":
         _render_news_recon()
         return

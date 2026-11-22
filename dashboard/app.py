@@ -1033,6 +1033,16 @@ def main():
             default="持仓管理",
         )
 
+        # 页面访问埋点（2026-11-22）：每会话每页只记一次，避免 rerun 刷计数
+        try:
+            from dashboard.components.page_visit_tracker import record_visit as _pv
+            _seen = st.session_state.setdefault("_pv_seen", set())
+            if page not in _seen:
+                _seen.add(page)
+                _pv(page)
+        except Exception:  # noqa: BLE001
+            pass
+
         # 九宫格状态口径已固定为「并排对照」（2026-11-08 用户拍板移除切换器），
         # grid_version.get_grid_mode()/dual_mode() 恒返回 dual，无需任何控件。
 
@@ -1133,6 +1143,17 @@ def main():
         # 运行保障（可观测性）：最近运行 / 下次运行 / 失败原因 / 双源校验
         _render_run_observability()
         render_src_badge("derived", base=["history"])
+
+        # 页面活跃度报告（2026-11-22）：哪些页面长期未使用，可据此精简
+        try:
+            from dashboard.components.page_visit_tracker import render_activity_report
+            _known_pages = ["市场温度计", "板块轮动监控", "持仓管理", "盘后报告"]
+            _known_pages += ["板块生态观察/" + t
+                             for t in ("新闻对账", "分布热力", "形态轨迹", "形态迁移")]
+            with st.expander("📅 页面活跃度（30 天未用会列出）", expanded=False):
+                render_activity_report(_known_pages, threshold_days=30)
+        except Exception:  # noqa: BLE001
+            pass
 
         st.markdown("---")
         # 数据来源图例：解码界面各数据块的来源徽标
