@@ -11,6 +11,8 @@
   - RS加速度: 动量的变化量（拐点判断）
 """
 
+import os
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Optional, Dict
 import numpy as np
 import pandas as pd
@@ -34,6 +36,10 @@ class RelativeStrength:
         """
         self.parquet_store = parquet_store
         self.sqlite_store = sqlite_store
+        # 2026-11-22 优化：基准指数 parquet 被 90+ 板块重复读取（同一份基准）。
+        # 实例级缓存，一次批量计算内只读一次盘；下游 _align_dates 会 .copy()，
+        # 不修改本缓存。跨批次（新交易日）用新实例，不会读到过期数据。
+        self._benchmark_cache = {}
 
     # ============================================================
     # 内部辅助方法
@@ -82,6 +88,9 @@ class RelativeStrength:
         返回:
             DataFrame，列名为 date/close
         """
+        # 缓存命中：同一基准在同一批次内被多个板块复用，避免重复读盘
+        if benchmark_code in self._benchmark_cache:
+            return self._benchmark_cache[benchmark_code]
         # 尝试多种格式加载基准数据
         # parquet文件命名：benchmark_sh000300.parquet
         # benchmark_code: "000300.SH"
@@ -106,6 +115,7 @@ class RelativeStrength:
         if "date" in df.columns:
             df["date"] = pd.to_datetime(df["date"])
             df = df.sort_values("date").reset_index(drop=True)
+        self._benchmark_cache[benchmark_code] = df
         return df
 
     def _align_dates(self, sector_df: pd.DataFrame, benchmark_df: pd.DataFrame) -> pd.DataFrame:
@@ -424,42 +434,59 @@ class RelativeStrength:
             logger.error("未找到板块-基准映射数据")
             return {}
 
+        # 2026-11-22 优化：串行→并发。每个板块读自己的 parquet + 独立计算，
+        # 基准数据已有实例缓存，线程安全。INDICATOR_WORKERS=1 可退回串行。
+        try:
+            workers = max(1, min(16, int(os.environ.get("INDICATOR_WORKERS", "8"))))
+        except Exception:  # noqa: BLE001
+            workers = 8
+
+        rows = list(benchmark_map[["sector_code", "benchmark_code"]].itertuples(index=False, name=None))
+
+        def _calc_one(sector_code, benchmark_code):
+            # 返回 (code, df|None, status)  status: ok/fail/skip
+            if not self.parquet_store.index_hist_exists(sector_code):
+                logger.debug(f"板块 {sector_code} 数据文件不存在，跳过")
+                return sector_code, None, "skip"
+            benchmark_df = self._load_benchmark_data(benchmark_code)
+            if benchmark_df is None:
+                logger.debug(f"基准指数 {benchmark_code} 数据不存在，跳过板块 {sector_code}")
+                return sector_code, None, "skip"
+            df = self.calc_all_rs_indicators(sector_code, benchmark_code, window, lookback)
+            if df is not None and not df.empty:
+                return sector_code, df, "ok"
+            return sector_code, None, "fail"
+
         results = {}
-        success_count = 0
-        fail_count = 0
-        skip_count = 0
-
-        for _, row in benchmark_map.iterrows():
-            sector_code = row["sector_code"]
-            benchmark_code = row["benchmark_code"]
-
-            try:
-                # 检查板块数据是否存在
-                if not self.parquet_store.index_hist_exists(sector_code):
-                    logger.debug(f"板块 {sector_code} 数据文件不存在，跳过")
-                    skip_count += 1
-                    continue
-
-                # 检查基准数据是否存在（使用与 _load_benchmark_data 相同的格式转换）
-                benchmark_df = self._load_benchmark_data(benchmark_code)
-                if benchmark_df is None:
-                    logger.debug(f"基准指数 {benchmark_code} 数据不存在，跳过板块 {sector_code}")
-                    skip_count += 1
-                    continue
-
-                df = self.calc_all_rs_indicators(sector_code, benchmark_code, window, lookback)
-                if df is not None and not df.empty:
-                    results[sector_code] = df
-                    success_count += 1
-                else:
-                    fail_count += 1
-
-            except Exception as e:
-                logger.error(f"计算板块 {sector_code} RS指标异常: {e}")
-                fail_count += 1
+        status_count = {"ok": 0, "fail": 0, "skip": 0}
+        if workers <= 1:
+            for code, bcode in rows:
+                try:
+                    c, df, st = _calc_one(code, bcode)
+                    status_count[st] += 1
+                    if df is not None:
+                        results[c] = df
+                except Exception as e:  # noqa: BLE001
+                    logger.error(f"计算板块 {code} RS指标异常: {e}")
+                    status_count["fail"] += 1
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as ex:
+                futs = []
+                for code, bcode in rows:
+                    futs.append((code, ex.submit(_calc_one, code, bcode)))
+                for code, fut in futs:
+                    try:
+                        c, df, st = fut.result()
+                        status_count[st] += 1
+                        if df is not None:
+                            results[c] = df
+                    except Exception as e:  # noqa: BLE001
+                        logger.error(f"计算板块 {code} RS指标异常: {e}")
+                        status_count["fail"] += 1
 
         logger.info(
-            f"批量RS计算完成: 成功={success_count}, 失败={fail_count}, 跳过={skip_count}"
+            f"批量RS计算完成: 成功={status_count['ok']}, 失败={status_count['fail']}, "
+            f"跳过={status_count['skip']} (workers={workers})"
         )
         return results
 

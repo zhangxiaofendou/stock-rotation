@@ -23,6 +23,9 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+import os
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
 import pandas as pd
 from config.logger import get_logger
 from config.settings import PARQUET_DIR
@@ -39,6 +42,15 @@ OUTPUT_DIR = PARQUET_DIR / "indicators"
 RS_DIR = OUTPUT_DIR / "rs"
 TREND_DIR = OUTPUT_DIR / "trend"
 CROWDING_DIR = OUTPUT_DIR / "crowding"
+
+# 2026-11-22 优化：RS/trend/crowding 三批都是「每板块读 parquet + 独立写文件」，
+# 天然可并发。云端 2vCPU + 网络盘 I/O 等待占大头，并发 8 能把串行 90 次读盘
+# 摊薄。设 INDICATOR_WORKERS=1 退回串行（应急/排查用）。
+def _workers() -> int:
+    try:
+        return max(1, min(16, int(os.environ.get("INDICATOR_WORKERS", "8"))))
+    except Exception:  # noqa: BLE001
+        return 8
 
 
 def ensure_output_dirs():
@@ -103,31 +115,40 @@ def calc_all_trend_indicators(parquet_store, sqlite_store):
         logger.error("未找到板块-基准映射数据")
         return
 
-    success_count = 0
-    fail_count = 0
-    skip_count = 0
+    workers = _workers()
+    codes = list(benchmark_map["sector_code"])
 
-    for _, row in benchmark_map.iterrows():
-        sector_code = row["sector_code"]
-        try:
-            if not parquet_store.index_hist_exists(sector_code):
-                logger.debug(f"板块 {sector_code} 数据不存在，跳过")
-                skip_count += 1
-                continue
+    def _calc_one(sector_code):
+        if not parquet_store.index_hist_exists(sector_code):
+            logger.debug(f"板块 {sector_code} 数据不存在，跳过")
+            return "skip"
+        df = trend.calc_trend_series(sector_code)
+        if df is not None and not df.empty:
+            safe_code = sector_code.replace(".", "_")
+            df.to_parquet(TREND_DIR / f"{safe_code}.parquet", index=False)
+            return "ok"
+        return "fail"
 
-            df = trend.calc_trend_series(sector_code)
-            if df is not None and not df.empty:
-                safe_code = sector_code.replace(".", "_")
-                output_path = TREND_DIR / f"{safe_code}.parquet"
-                df.to_parquet(output_path, index=False)
-                success_count += 1
-            else:
-                fail_count += 1
-        except Exception as e:
-            logger.error(f"计算板块 {sector_code} 趋势异常: {e}")
-            fail_count += 1
+    status = {"ok": 0, "fail": 0, "skip": 0}
+    if workers <= 1:
+        for code in codes:
+            try:
+                status[_calc_one(code)] += 1
+            except Exception as e:  # noqa: BLE001
+                logger.error(f"计算板块 {code} 趋势异常: {e}")
+                status["fail"] += 1
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            futs = [(c, ex.submit(_calc_one, c)) for c in codes]
+            for code, fut in futs:
+                try:
+                    status[fut.result()] += 1
+                except Exception as e:  # noqa: BLE001
+                    logger.error(f"计算板块 {code} 趋势异常: {e}")
+                    status["fail"] += 1
 
-    logger.info(f"价格趋势批量计算完成: 成功={success_count}, 失败={fail_count}, 跳过={skip_count}")
+    logger.info(f"价格趋势批量计算完成: 成功={status['ok']}, 失败={status['fail']}, "
+                f"跳过={status['skip']} (workers={workers})")
 
 
 def calc_all_crowding_indicators(parquet_store, sqlite_store):
@@ -149,31 +170,40 @@ def calc_all_crowding_indicators(parquet_store, sqlite_store):
         logger.error("未找到板块-基准映射数据")
         return
 
-    success_count = 0
-    fail_count = 0
-    skip_count = 0
+    workers = _workers()
+    codes = list(benchmark_map["sector_code"])
 
-    for _, row in benchmark_map.iterrows():
-        sector_code = row["sector_code"]
-        try:
-            if not parquet_store.index_hist_exists(sector_code):
-                logger.debug(f"板块 {sector_code} 数据不存在，跳过")
-                skip_count += 1
-                continue
+    def _calc_one(sector_code):
+        if not parquet_store.index_hist_exists(sector_code):
+            logger.debug(f"板块 {sector_code} 数据不存在，跳过")
+            return "skip"
+        df = crowding.calc_crowding_score(sector_code)
+        if df is not None and not df.empty:
+            safe_code = sector_code.replace(".", "_")
+            df.to_parquet(CROWDING_DIR / f"{safe_code}.parquet", index=False)
+            return "ok"
+        return "fail"
 
-            df = crowding.calc_crowding_score(sector_code)
-            if df is not None and not df.empty:
-                safe_code = sector_code.replace(".", "_")
-                output_path = CROWDING_DIR / f"{safe_code}.parquet"
-                df.to_parquet(output_path, index=False)
-                success_count += 1
-            else:
-                fail_count += 1
-        except Exception as e:
-            logger.error(f"计算板块 {sector_code} 拥挤度异常: {e}")
-            fail_count += 1
+    status = {"ok": 0, "fail": 0, "skip": 0}
+    if workers <= 1:
+        for code in codes:
+            try:
+                status[_calc_one(code)] += 1
+            except Exception as e:  # noqa: BLE001
+                logger.error(f"计算板块 {code} 拥挤度异常: {e}")
+                status["fail"] += 1
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            futs = [(c, ex.submit(_calc_one, c)) for c in codes]
+            for code, fut in futs:
+                try:
+                    status[fut.result()] += 1
+                except Exception as e:  # noqa: BLE001
+                    logger.error(f"计算板块 {code} 拥挤度异常: {e}")
+                    status["fail"] += 1
 
-    logger.info(f"拥挤度批量计算完成: 成功={success_count}, 失败={fail_count}, 跳过={skip_count}")
+    logger.info(f"拥挤度批量计算完成: 成功={status['ok']}, 失败={status['fail']}, "
+                f"跳过={status['skip']} (workers={workers})")
 
 
 def main():

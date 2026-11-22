@@ -519,9 +519,27 @@ def build(codes, days: int = 400, workers: int = 8, max_codes: int = None,
 
     store = ParquetStore()
     ref = reference_date()
+    # 2026-11-22 优化：预扫描要对 5600+ 只逐个读 parquet 的 date 列判断
+    # 是否已最新（冷盘实测约 135s，占个股步骤 200s 的大头）。改为 8 线程
+    # 并发读，只读不写、判定逻辑不变；STOCK_SCAN_WORKERS=1 可退回串行。
+    try:
+        scan_workers = max(1, min(32, int(os.environ.get("STOCK_SCAN_WORKERS", "8"))))
+    except Exception:  # noqa: BLE001
+        scan_workers = 8
+
+    def _max_date(c):
+        return c, _existing_max_date(store, c) if ref else ""
+
+    if scan_workers <= 1:
+        max_dates = dict(_max_date(c) for c in codes)
+    else:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=scan_workers) as ex:
+            max_dates = dict(ex.map(_max_date, codes))
+
     todo = []
     for c in codes:
-        if ref and _existing_max_date(store, c) >= ref:
+        if ref and max_dates.get(c, "") >= ref:
             stats["skipped"] += 1
             continue
         todo.append(c)

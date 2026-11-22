@@ -53,6 +53,7 @@ SUITES = [
     ("管线目标交易日", "tests/selfcheck_pipeline_target.py"),
     ("管线守卫部分滞后", "tests/selfcheck_guard_partial_lag.py"),
     ("数据更新性能优化（计时/重试/索引/并发）", "tests/selfcheck_pipeline_optimization.py"),
+    ("管线提速（RS缓存+并发/预扫描并发）", "tests/selfcheck_pipeline_speed.py"),
     ("Sankey 板块组配色", "tests/selfcheck_sankey_group_color.py"),
     ("行情 per-code 缓存", "tests/selfcheck_quote_cache.py"),
     ("行业名→代码关联", "tests/selfcheck_sector_resolve.py"),
