@@ -632,9 +632,10 @@ def _render_pipeline_progress():
         if stuck:
             st.error("⚠️ 管线超过 30 分钟无进度更新，可能已卡死。可重新点击「手动刷新全部数据」重试。")
         else:
+            # 2026-11-23 切页提速：去掉 time.sleep(5)+st.rerun()——它会阻塞主线程
+            # 并整页重跑，后台管线运行期间每次切页都被卡住。改由侧栏的
+            # @st.fragment(run_every="5s") 独立定时刷新进度，主线程零阻塞。
             st.caption("每 5 秒自动刷新进度，请保持页面打开…")
-            time.sleep(5)
-            st.rerun()
     elif status == "done":
         st.success(f"✅ **管线已完成**（{state.get('finished_at', '')}）")
         st.info("页面缓存已刷新，可在各模块查看最新数据。")
@@ -651,6 +652,22 @@ def _render_pipeline_progress():
                 PIPELINE_PROGRESS_PATH.unlink()
         except Exception:
             pass
+
+
+@st.fragment(run_every="5s")
+def _progress_fragment():
+    """后台运行状态：每 5 秒独立刷新本组件，不阻塞主线程、不整页 rerun。
+
+    2026-11-23 切页提速：原 render_runtime_status(auto_refresh=True) 内部
+    time.sleep(5)+st.rerun() 会阻塞主线程并触发整页重跑，后台管线运行时
+    （每天 22:00 起十几分钟）用户每次切页都被卡 5 秒。fragment 是 Streamlit
+    官方的局部定时刷新机制，刷新范围限于本组件，与其它页面操作互不干扰。
+    """
+    try:
+        from dashboard.components.runtime_status import render_runtime_status_fragment
+        render_runtime_status_fragment()
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _render_run_observability():
@@ -1064,13 +1081,10 @@ def main():
         st.markdown("### 📡 数据状态")
         render_src_badge("derived", base=["ths_kline", "em_flow"])
 
-        # 运行状态进度条（2026-11-16）：把后台正在做的事显示出来，
-        # 避免用户只看到右上角转圈却不知道在跑什么。
-        try:
-            from dashboard.components.runtime_status import render_runtime_status
-            render_runtime_status(auto_refresh=True)
-        except Exception:  # noqa: BLE001
-            pass
+        # 运行状态进度条：用 fragment 每 5 秒自刷新（2026-11-23 切页提速）。
+        # 旧版 render_runtime_status(auto_refresh=True) 内部 time.sleep(5)+st.rerun()
+        # 会阻塞主线程并整页重跑——后台管线运行期间每次切页都被卡 5 秒。
+        _progress_fragment()
 
         # 本次登录耗时明细（2026-11-16）：登录成功后显示每个任务各花了几秒。
         try:

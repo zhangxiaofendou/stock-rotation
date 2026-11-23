@@ -224,10 +224,11 @@ def render_runtime_status(st_container=None, auto_refresh: bool = False) -> None
             # 无步骤清单时给一个不确定进度条（indeterminate）
             box.progress(0.0, text=cur or "处理中…")
         box.caption(f"已运行 {int(secs)} 秒 · 每 5 秒自动刷新 · 可关页，后台继续跑")
-        if auto_refresh:
-            import time as _t
-            _t.sleep(5)
-            st.rerun()
+        # 2026-11-23 切页提速：原实现这里 time.sleep(5) + st.rerun() 阻塞主线程并
+        # 整页重跑——后台管线运行期间（每天22:00起十几分钟），用户每次切页都会被
+        # 这 5 秒 sleep 卡住，且 rerun 后再次命中，表现为「切页极慢/卡住」。
+        # 改为由调用方的 @st.fragment(run_every="5s") 定时刷新，本函数只渲染当前状态，
+        # 绝不 sleep / rerun（fragment 内也不允许 st.rerun()）。auto_refresh 参数保留兼容。
     elif status == "done":
         box.success(f"✅ **{title}** 已完成（耗时 {int(secs)} 秒）")
         if cur:
@@ -238,3 +239,13 @@ def render_runtime_status(st_container=None, auto_refresh: bool = False) -> None
             box.caption(cur)
         if state.get("error"):
             box.caption(state["error"])
+
+
+def render_runtime_status_fragment() -> None:
+    """侧栏运行状态渲染入口（供 @st.fragment 包装）。
+
+    本模块刻意不在顶层 import streamlit（后台线程也要能 import 它），所以 fragment
+    装饰器由调用方 app.py 施加——见 app.py 的 _progress_fragment()。这里只负责渲染
+    当前状态，绝不 sleep / rerun。
+    """
+    render_runtime_status()

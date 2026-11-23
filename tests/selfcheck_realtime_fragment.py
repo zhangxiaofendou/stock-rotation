@@ -15,7 +15,13 @@ from unittest import mock
 
 # 在 import dashboard.app 之前把 streamlit 换成 fake，避免依赖真实运行时
 _fake_st = types.SimpleNamespace()
-_fake_st.fragment = lambda f: f  # 装饰器视为 identity，便于直接调用函数体
+# 装饰器视为 identity；须接受 run_every 等关键字参数（2026-11-23 进度轮询
+# 改造后 app.py 用了 @st.fragment(run_every="5s")，mock 不收参会 TypeError）
+def _fake_fragment(func=None, **kwargs):
+    if func is not None and callable(func):
+        return func
+    return lambda f: f
+_fake_st.fragment = _fake_fragment
 _fake_st.rerun = mock.MagicMock()
 _fake_st.cache_data = lambda *a, **k: (lambda f: f)
 _fake_st.cache_resource = lambda *a, **k: (lambda f: f)

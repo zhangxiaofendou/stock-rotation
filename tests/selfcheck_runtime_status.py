@@ -165,6 +165,25 @@ class RuntimeStatusTest(unittest.TestCase):
 class IntegrationTest(unittest.TestCase):
     """防假绿：断言这套机制真的接进了页面，不是写了没人用的孤儿模块。"""
 
+    def test_no_blocking_sleep_rerun_on_switch(self):
+        """防假绿：进度轮询不得用 sleep+rerun 阻塞主线程（2026-11-23 切页提速）。
+
+        后台管线运行期间，旧实现每次页面 rerun（含切页）都 time.sleep(5)+st.rerun()
+        并整页重跑，导致切页卡 5 秒且循环。改为 @st.fragment(run_every) 局部定时刷新。
+        """
+        with open(os.path.join(ROOT, "dashboard/components/runtime_status.py"),
+                  encoding="utf-8") as fh:
+            rs = fh.read()
+        # 去掉注释行后，running 分支不得再有真正的 sleep/rerun 调用
+        code_lines = [ln for ln in rs.splitlines() if not ln.strip().startswith("#")]
+        code = "\n".join(code_lines)
+        self.assertNotIn("sleep(5)", code, "render 里仍有 sleep(5) 阻塞")
+        self.assertNotIn("st.rerun()", code, "render 里仍有 st.rerun() 整页重跑")
+        with open(os.path.join(ROOT, "dashboard/app.py"), encoding="utf-8") as fh:
+            app = fh.read()
+        self.assertIn("@st.fragment(run_every=", app, "app 缺少 fragment 定时刷新")
+        self.assertIn("_progress_fragment()", app, "app 侧栏未调用 fragment 进度组件")
+
     def test_app_and_auth_reference_runtime_status(self):
         for rel in ("dashboard/app.py", "auth.py"):
             with open(os.path.join(ROOT, rel), encoding="utf-8") as fh:
