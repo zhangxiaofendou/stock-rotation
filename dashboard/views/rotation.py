@@ -260,6 +260,21 @@ def _load_stock_close_series(code: str):
         return None
 
 
+@st.cache_data(ttl=1800, show_spinner=False)
+def _board_data_date() -> str:
+    """板块行情数据日期（与顶部徽章同源，取自 freshness），供与个股日期对比标注。"""
+    try:
+        from data.storage.sqlite_store import SQLiteStore
+        fresh = SQLiteStore().get_freshness_report()
+        if fresh is None or fresh.empty:
+            return ""
+        ends = [str(x)[:10] for x in fresh["data_end_date"].dropna().tolist()
+                if len(str(x)) >= 10 and str(x).lower() != "nan"]
+        return max(ends) if ends else ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 @st.cache_data(ttl=1800)
 def _scan_all_cycles():
     """读取「个股 → 上一轮上涨周期」索引，返回 ``({code: 周期信息}, coverage)``。
@@ -484,9 +499,21 @@ def _render_signal_trends(state_df: pd.DataFrame):
     else:
         from data.build_stock_hist import full_market_universe
         total_codes = len(full_market_universe())
+        # 2026-11-23：两个日期口径不同，明确标注避免误读——
+        # 顶部徽章=板块行情日期；这里=个股日线日期。个股落后时如实提示。
+        stock_date = str(cover.get("latest") or "")[:10]
+        board_date = _board_data_date()
+        lag_note = ""
+        if stock_date and board_date and stock_date < board_date:
+            lag_note = (
+                f"　⚠️ 个股数据比板块（{board_date}）滞后，翻倍股名单可能未反映最新行情，"
+                "后台正按交易日逐步补齐。"
+            )
         st.caption(
             f"已扫描个股日线 **{cover['files']}** / 全市场 **{total_codes}** 只 · "
-            f"可判读周期 **{cover['with_cycle']}** 只 · 数据截至 **{cover['latest'] or '—'}**"
+            f"可判读周期 **{cover['with_cycle']}** 只 · "
+            f"**个股数据**截至 **{stock_date or '—'}**（上方徽章日期为板块行情，两者口径不同）"
+            + lag_note
         )
 
     mapping = offline_sector_components([s["code"] for s in sectors])

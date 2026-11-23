@@ -241,7 +241,8 @@ def reference_date() -> str:
 _STOCK_STALE_CACHE = {}   # {(target, sample): (ts, result)}  进程内 5 分钟缓存
 
 
-def stock_hist_is_stale(target: str = "", sample: int = 30, stale_ratio: float = 0.5) -> tuple:
+def stock_hist_is_stale(target: str = "", sample: int = 30, stale_ratio: float = 0.5,
+                        force: bool = False) -> tuple:
     """抽样判断个股日线是否整体落后于目标交易日（只读、低成本）。
 
     背景（2026-11-19）：自动刷新判定此前只看 freshness 表里的板块K线日期
@@ -251,6 +252,9 @@ def stock_hist_is_stale(target: str = "", sample: int = 30, stale_ratio: float =
     返回 ``(is_stale: bool, ratio: float)``：ratio = 抽样中「最新日期 < target」的比例。
     ratio >= stale_ratio 判为陈旧。target 为空时取 reference_date()。
     文件数不足 sample 时全量检查；无个股文件返回 (True, 1.0)（缺失即陈旧）。
+
+    force=True 绕过 5 分钟缓存——补齐循环里每轮都更新了文件，必须重判新鲜度，
+    否则缓存会让"刚补完"仍被当成陈旧（或反过来）。
     """
     try:
         target = str(target or reference_date() or "")[:10]
@@ -258,9 +262,10 @@ def stock_hist_is_stale(target: str = "", sample: int = 30, stale_ratio: float =
         # 读 40 个 parquet 会显著拖慢页面（实测 8 页签自检 42s→109s）。
         # 陈旧判定结果 5 分钟内不会变化，缓存安全。
         ck = (target, sample, stale_ratio)
-        cached = _STOCK_STALE_CACHE.get(ck)
-        if cached and (time.time() - cached[0]) < 300:
-            return cached[1]
+        if not force:
+            cached = _STOCK_STALE_CACHE.get(ck)
+            if cached and (time.time() - cached[0]) < 300:
+                return cached[1]
         stock_dir = Path(PARQUET_DIR) / "stock_hist"
         files = list(stock_dir.glob("*.parquet")) if stock_dir.is_dir() else []
         if not files:
@@ -658,18 +663,25 @@ def fill_full_market(min_stocks: int = 3000, max_rounds: int = 8,
         stats["failed"] += int(r.get("failed", 0))
         stats["skipped"] += int(r.get("skipped", 0))
 
-    # 日常：覆盖已足 → 只跑一轮增量（不重复抓 5600 只）。
-    # 之前用「索引不过时」(cycle_index_stale) 才走此路径，会导致文件数不变、但行情
-    # 变了（翻倍股名单变动）时索引不刷新——stale 只看「行数/文件数」比，不比内容。
-    # 2026-11-19 优化：返回前改为**按需重建**周期索引（原为无条件重建，~47s 固定开销）。
-    # 用 mtime 判据：增量若真的更新了个股文件（mtime 变新）就重建；全部跳过则跳过，
-    # 既覆盖「行情变动但文件数不变」，又省掉无变化日的 47 秒。
-    if stats["cached"] >= min_stocks:
+    # 日常快路径：文件数够 **且** 数据新鲜 → 只跑一轮增量（不重复抓 5600 只）。
+    # 2026-11-23 修复（关键）：此前只看「文件数量」判断覆盖达标——文件早够 5643 只，
+    # 于是永远只跑一轮 150s 增量；但种子包里 2000+ 只停在 11-06，一轮只补到 371 只，
+    # 其余 AkShare 断连失败被跳过 → 数据永远新旧混杂、翻倍股榜单日期对不上。
+    # 现在加新鲜度判据：抽样落后占比 >= stale_ratio 判陈旧，陈旧就不要走快路径，
+    # 落到下面的多轮循环继续补（受 max_rounds / wall_clock / 连续无新增约束）。
+    coverage_ok = stats["cached"] >= min_stocks
+    fresh_ok = False
+    if coverage_ok:
+        try:
+            fresh_ok = not stock_hist_is_stale(force=True)[0]
+        except Exception:  # noqa: BLE001
+            fresh_ok = False  # 判定失败保守走多轮补，不因异常跳过修复
+    if coverage_ok and fresh_ok:
         _accum(enrich_stock_hist())
         stats["rounds"] = 1
         stats["cached"] = _cached_stock_count()
         stats["done"] = True
-        stats["reason"] = "覆盖已达标，执行常规增量"
+        stats["reason"] = "覆盖已达标且数据新鲜，执行常规增量"
         stats["elapsed"] = round(time.time() - started, 1)
         try:
             if cycle_index_needs_rebuild():
@@ -680,6 +692,8 @@ def fill_full_market(min_stocks: int = 3000, max_rounds: int = 8,
         except Exception as e:  # noqa: BLE001
             logger.warning(f"日常增量后重建周期索引失败（不影响抓取）: {e}")
         return stats
+    if coverage_ok and not fresh_ok:
+        logger.info("文件数达标但个股数据抽样落后，进入多轮补齐（新鲜度优先）")
 
     zero_rounds = 0
     for _ in range(max(1, int(max_rounds))):
@@ -695,9 +709,15 @@ def fill_full_market(min_stocks: int = 3000, max_rounds: int = 8,
                 build_cycle_index()
             except Exception as e:  # noqa: BLE001
                 logger.warning(f"补建周期索引失败（不影响抓取）: {e}")
-        if stats["cached"] >= min_stocks and not cycle_index_stale():
+        # 2026-11-23：达标判据加新鲜度——数量够但数据旧不能算补齐。
+        # force=True 绕过 5 分钟缓存，反映本轮刚补的结果。
+        try:
+            fresh = not stock_hist_is_stale(force=True)[0]
+        except Exception:  # noqa: BLE001
+            fresh = False
+        if stats["cached"] >= min_stocks and fresh and not cycle_index_stale():
             stats["done"] = True
-            stats["reason"] = "全市场覆盖达标且索引已生成"
+            stats["reason"] = "全市场覆盖达标、数据新鲜且索引已生成"
             break
         zero_rounds = zero_rounds + 1 if int(r.get("ok", 0)) == 0 else 0
         if zero_rounds >= 2:

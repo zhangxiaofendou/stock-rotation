@@ -515,6 +515,11 @@ def test_cycle_index(tmp: str):
           len(cycles) == 6 and abs(cycles["600001"]["gain"] - 2.5) < 0.01,
           str({k: round(v["gain"], 2) for k, v in cycles.items()}))
     check("覆盖统计带数据截至日", bool(cov.get("latest")), str(cov))
+    # 2026-11-23：榜单日期必须标注口径（个股 vs 板块），否则用户误以为两处日期矛盾
+    src = Path(ROOT, "dashboard/views/rotation.py").read_text(encoding="utf-8")
+    check("榜单日期标注'个股数据'+口径说明",
+          "个股数据" in src and "口径不同" in src and "滞后" in src,
+          "源码缺少个股/板块日期口径标注")
 
 
 def test_fill_full_market(tmp: str):
@@ -541,8 +546,15 @@ def test_fill_full_market(tmp: str):
             state["i"] += 1
             return {"ok": oks[min(k, len(oks) - 1)], "failed": 0, "skipped": 0}
 
+        # 新鲜度跟随覆盖数：>=3000 判新鲜（未落后），否则判陈旧。
+        # 这样 r1 文件数够且新鲜→快路径一轮；r2 补到 3200 后新鲜→退出；
+        # r3/r4 始终不足→判陈旧→受连续无新增/最大轮数约束。
+        def _fresh(**kw):
+            return (not _count() >= 3000, 0.0)
+
         with mock.patch.object(bsh, "_cached_stock_count", side_effect=_count), \
              mock.patch.object(bsh, "enrich_stock_hist", side_effect=_enrich), \
+             mock.patch.object(bsh, "stock_hist_is_stale", side_effect=_fresh), \
              mock.patch.object(bsh, "CYCLE_INDEX_PATH", idx), \
              mock.patch.object(bsh, "build_cycle_index", bc_mock), \
              mock.patch.object(bsh.time, "sleep", return_value=None):
@@ -551,11 +563,37 @@ def test_fill_full_market(tmp: str):
         return res, state["enrich"], bc_mock
 
     r1, n1, bc1 = _run([5000], [0])
-    check("覆盖已达标 → 只跑一轮常规增量，不重复抓全市场",
+    check("覆盖达标且数据新鲜 → 只跑一轮常规增量，不重复抓全市场",
           n1 == 1 and r1["rounds"] == 1 and r1["done"] and "常规增量" in r1["reason"],
           f"轮数 {r1['rounds']} / {r1['reason']}")
     check("日常路径每日无条件重建周期索引（行情变动反映到榜单）",
           bc1.called, "")
+
+    # 2026-11-23 关键回归：文件数够但数据陈旧（种子包旧数据）→ 不能只跑一轮就 done，
+    # 必须进入多轮循环继续补，直到新鲜或连续无新增。
+    def _run_stale(seq, oks, max_rounds=5):
+        state = {"i": 0, "enrich": 0}
+        def _count():
+            return seq[min(state["i"], len(seq) - 1)]
+        def _enrich():
+            k = state["enrich"]
+            state["enrich"] += 1
+            state["i"] += 1
+            return {"ok": oks[min(k, len(oks) - 1)], "failed": 0, "skipped": 0}
+        with mock.patch.object(bsh, "_cached_stock_count", side_effect=_count), \
+             mock.patch.object(bsh, "enrich_stock_hist", side_effect=_enrich), \
+             mock.patch.object(bsh, "stock_hist_is_stale", return_value=(True, 0.8)), \
+             mock.patch.object(bsh, "CYCLE_INDEX_PATH", idx), \
+             mock.patch.object(bsh, "build_cycle_index", mock.MagicMock()), \
+             mock.patch.object(bsh.time, "sleep", return_value=None):
+            res = bsh.fill_full_market(min_stocks=3000, max_rounds=max_rounds,
+                                       wall_clock=3600)
+        return res, state["enrich"]
+
+    rs, ns = _run_stale([5000], [100] * 5)
+    check("文件数够但个股数据陈旧 → 多轮补齐而非一轮即停",
+          ns >= 2 and rs["rounds"] >= 2,
+          f"轮数 {rs['rounds']} / {rs['reason']}")
 
     r2, n2, _ = _run([100, 1200, 2500, 3200], [1000] * 4)
     check("覆盖不足 → 同一次任务内循环补到达标",
