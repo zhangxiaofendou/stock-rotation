@@ -448,32 +448,6 @@ def enrich_confirmation_factors(target: str):
     enrich_divergence(target)
 
 
-def generate_daily_report():
-    """管线末尾生成当日盘后报告，并按订阅推送通知（PRD 阶段 D）。
-
-    报告只汇总已计算结果，失败不影响主管线。通知走统一 NotificationService，
-    仅当事件已订阅且渠道已配置时才真正发送。
-    """
-    try:
-        from report.generator import generate_report
-        res = generate_report()
-        logger.info("盘后报告已生成：%s", res["as_of_date"])
-        # 失败告警：若市场环境为防御/熔断，单独补发一条通知（复用统一服务）
-        try:
-            from notification.service import NotificationService
-            svc = NotificationService()
-            if svc.should_notify("report_generated"):
-                svc.notify_event(
-                    "report_generated",
-                    f"盘后报告 {res['as_of_date']} 已生成",
-                    "盘后报告已生成，详见应用内「盘后报告」页。",
-                )
-        except Exception as e:
-            logger.warning("盘后报告通知失败（不影响报告生成）: %s", e)
-    except Exception as e:
-        logger.error(f"盘后报告生成失败: {e}")
-
-
 def run_module(mod: str) -> int:
     """以子进程运行一个 python -m 模块，捕获日志。返回 returncode。"""
     logger.info(f"▶ 执行 python -m {mod}")
@@ -614,9 +588,7 @@ def main():
             )
             # 2026-11-22 用户要求：信号事件同步/表现补全两步已从管线移除
             # （对应网页「信号绩效」4 个账本页签亦一并移除）。账本不再每日更新。
-            # 管线末尾生成当日盘后报告（含通知）
-            generate_daily_report()
-            _step("盘后报告: ok")
+            # 2026-11-23 用户要求移除盘后报告页面及其管线步骤（含通知）
         else:
             # 非交易日但数据滞后：仍补跑到最新交易日收盘（如周六补周五数据），
             # 确保「当日更新失败 → 下一次有网时必补到最新交易日收盘」。
@@ -686,9 +658,7 @@ def main():
                 _step(f"确认因子: 跳过({e})")
             # 2026-11-22 用户要求：信号事件同步(原步骤5)/表现补全(原步骤6)已移除。
             # 账本不再每日更新，对应网页「信号绩效」4 个账本页签亦一并移除。
-            # 7. 管线末尾生成当日盘后报告（含通知）
-            generate_daily_report()
-            _step("盘后报告: ok")
+            # 2026-11-23 用户要求移除盘后报告页面及其管线步骤（含通知）
             logger.info(f"========== 每日全量更新管线完成 {today}（已更新至 {target} 收盘）==========")
 
         # 9. 行业 K 线兜底补齐（无论行情是否 current，确保 90 行业齐全，修复个别板块漏拉）

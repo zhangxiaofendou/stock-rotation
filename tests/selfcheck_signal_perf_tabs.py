@@ -130,6 +130,27 @@ class TabRenderTest(unittest.TestCase):
             os.path.exists(os.path.join(ROOT, "dashboard/views/strategy_research.py")),
             "strategy_research.py 仍存在")
 
+    def test_reports_removed(self):
+        """防假绿：盘后报告页+管线步骤已从导航/路由/管线移除（2026-11-23 用户要求）。"""
+        app_src = open(os.path.join(ROOT, "dashboard/app.py"),
+                       encoding="utf-8").read()
+        nav_line = next((ln for ln in app_src.splitlines()
+                         if "市场温度计" in ln and "[" in ln), "")
+        self.assertTrue(nav_line, "未找到导航列表行")
+        self.assertNotIn("盘后报告", nav_line, "导航仍含盘后报告")
+        self.assertNotIn('elif page == "盘后报告"', app_src, "路由仍含盘后报告")
+        self.assertFalse(
+            os.path.exists(os.path.join(ROOT, "dashboard/views/reports.py")),
+            "reports.py 仍存在")
+        pipe = open(os.path.join(ROOT, "data/daily_pipeline.py"),
+                    encoding="utf-8").read()
+        import re as _re
+        calls = [ln for ln in pipe.splitlines()
+                 if _re.search(r"(?<!def )\bgenerate_daily_report\s*\(", ln)
+                 and not ln.strip().startswith("#")]
+        self.assertEqual(calls, [], f"管线仍调用 generate_daily_report: {calls[:1]}")
+        self.assertNotIn('"盘后报告: ok"', pipe, "管线仍记录盘后报告步骤")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
