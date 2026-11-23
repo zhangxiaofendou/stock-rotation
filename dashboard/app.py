@@ -418,6 +418,10 @@ def _maybe_auto_refresh_on_stale():
       3. 若 local < target 或底层产物未达 target（data_is_current 为 False），
          说明数据过期 → 触发后台管线。
 
+    分层更新（2026-11-24 用户要求）：只按「判断类数据」(板块行情/RS/趋势) 判过期；
+    描述类个股数据（翻倍股榜单）的陈旧不在此触发，交给夜间定时任务分批补齐，
+    避免每次登录都被描述性数据拖着跑全量管线。
+
     轻量重试：每次会话用「上次触发时间」做节流——若距上次触发已超 6 小时且
     数据仍过期，会再次触发（解决「只试一次就放弃」的问题）。侧栏显示实时进度。
 
@@ -451,19 +455,13 @@ def _maybe_auto_refresh_on_stale():
         # 3) 是否过期：本地落后 或 底层产物未达 target
         stale = (not local) or (local < target) or (not data_is_current(target))
 
-        # 3b) 2026-11-19 关键修复：freshness 里的板块K线随镜像同步总是最新，
-        # 会掩盖「个股日线停在种子包旧日期」——抽样检查个股日线是否整体落后，
-        # 若落后也必须触发管线补齐（快照/账本都由个股日线派生，跟着旧）。
-        stock_stale, stock_ratio = (False, 0.0)
-        if not stale:
-            try:
-                from data.build_stock_hist import stock_hist_is_stale
-                stock_stale, stock_ratio = stock_hist_is_stale(target)
-                if stock_stale:
-                    logger.info("个股日线抽样落后占比 %.0f%%，纳入过期判定", stock_ratio * 100)
-                    stale = True
-            except Exception:  # noqa: BLE001
-                pass
+        # 2026-11-24 分层更新（用户明确要求）：
+        #   判断类（板块行情/RS/趋势/九宫格状态）旧 → 触发管线，保证做判断时数据最新；
+        #   描述类（个股日线/翻倍股榜单）旧 → 不触发，交给夜间定时任务分批补齐。
+        # 旧实现（2026-11-19 加的 3b）把个股落后也纳入过期判定——当时快照/账本依赖个股，
+        # 但如今分布快照有独立保鲜(breadth_snapshot_auto_refresh)、账本页签已移除、
+        # 翻倍股页已标注「个股数据整体滞后 X%」，不再需要靠登录管线补个股。
+        # 保留这个判定会让每次登录都被描述性数据拖着跑全量管线（8 分钟），违背分层意图。
 
         if not stale:
             # 已是最新：清掉节流标记，便于未来真正落后时再触发
@@ -479,8 +477,8 @@ def _maybe_auto_refresh_on_stale():
 
         st.session_state["_auto_refresh_done"] = True
         st.session_state["_auto_refresh_at"] = now_ts
-        logger.info(f"检测到本地数据过期(local={local}, target={target}, "
-                    f"个股落后占比={stock_ratio:.0%})，自动触发后台管线刷新")
+        logger.info(f"检测到判断类数据过期(local={local}, target={target})，"
+                    f"自动触发后台管线刷新（描述类个股数据不参与此判定）")
         threading.Thread(target=_background_pipeline_run, daemon=True).start()
     except Exception:
         logger.warning("启动自动刷新判断失败", exc_info=True)

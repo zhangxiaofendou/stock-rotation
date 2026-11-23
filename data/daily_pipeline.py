@@ -589,6 +589,27 @@ def main():
             # 2026-11-22 用户要求：信号事件同步/表现补全两步已从管线移除
             # （对应网页「信号绩效」4 个账本页签亦一并移除）。账本不再每日更新。
             # 2026-11-23 用户要求移除盘后报告页面及其管线步骤（含通知）
+            #
+            # 2026-11-24 分层更新：判断类已最新而「整个跳过」时，描述类个股数据
+            # （翻倍股榜单）仍可能停在旧日期。若判陈旧，在这里单独补个股——
+            # 它不参与登录触发（登录只看判断类），只在夜间定时任务跑管线时执行，
+            # 实现「判断类登录即新 / 描述类定时慢补」。fill_full_market 自带新鲜度
+            # 判定与时长上限，陈旧才多轮补、新鲜则一轮快速增量，不会空耗。
+            try:
+                from data.build_stock_hist import (
+                    fill_full_market, build_cycle_index, cycle_index_needs_rebuild)
+                from data.build_stock_hist import stock_hist_is_stale
+                if stock_hist_is_stale(force=True)[0]:
+                    logger.info("判断类已最新，但个股数据陈旧 → 夜间补描述类（翻倍股）")
+                    st_stats = fill_full_market()
+                    _step(f"个股补齐(描述类·判断类已最新): "
+                          f"{st_stats.get('ok', 0)}只/{st_stats.get('rounds', 0)}轮")
+                    if cycle_index_needs_rebuild():
+                        build_cycle_index()
+                else:
+                    logger.info("判断类与个股数据均最新，完全幂等跳过")
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"幂等分支个股补齐失败（不影响判断类）: {e}")
         else:
             # 非交易日但数据滞后：仍补跑到最新交易日收盘（如周六补周五数据），
             # 确保「当日更新失败 → 下一次有网时必补到最新交易日收盘」。

@@ -64,6 +64,15 @@ check(f"周日 07:30 目标=周五 08-07（实得 {sun}）", sun == "2026-08-07"
 # 目标永远不晚于当天。
 check("目标不晚于当天", mon_morning <= "2026-08-03" and tue_morning <= "2026-08-04")
 
+# 2026-11-24 分层更新：幂等跳过分支里必须仍补描述类个股数据（翻倍股），
+# 否则判断类一新就整个跳过、个股永远停在旧日期。源码断言防退化。
+import pathlib  # noqa: E402
+_pipe_src = pathlib.Path("data/daily_pipeline.py").read_text(encoding="utf-8")
+_start = _pipe_src.find("if data_is_current(target)")
+_island = _pipe_src[_start:_pipe_src.find("        else:", _start)]
+check("判断类幂等跳过时仍补描述类个股（翻倍股）",
+      "fill_full_market()" in _island and "stock_hist_is_stale" in _island)
+
 passed = sum(ok for _, ok in checks)
 for name, ok in checks:
     print(f"[{'OK' if ok else 'FAIL'}] {name}")
