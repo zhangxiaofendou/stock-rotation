@@ -500,21 +500,32 @@ def _render_signal_trends(state_df: pd.DataFrame):
         from data.build_stock_hist import full_market_universe
         total_codes = len(full_market_universe())
         # 2026-11-23：两个日期口径不同，明确标注避免误读——
-        # 顶部徽章=板块行情日期；这里=个股日线日期。个股落后时如实提示。
+        # 顶部徽章=板块行情日期；这里=个股日线日期。
+        # 滞后判断用「抽样落后占比」而非索引里最新一只的日期：只要有少数个股补到最新，
+        # latest_date.max() 就变成最新、会掩盖大部分个股仍停在旧日期的事实（用户反馈看不到提示）。
         stock_date = str(cover.get("latest") or "")[:10]
         board_date = _board_data_date()
-        lag_note = ""
-        if stock_date and board_date and stock_date < board_date:
-            lag_note = (
-                f"　⚠️ 个股数据比板块（{board_date}）滞后，翻倍股名单可能未反映最新行情，"
-                "后台正按交易日逐步补齐。"
-            )
         st.caption(
             f"已扫描个股日线 **{cover['files']}** / 全市场 **{total_codes}** 只 · "
             f"可判读周期 **{cover['with_cycle']}** 只 · "
-            f"**个股数据**截至 **{stock_date or '—'}**（上方徽章日期为板块行情，两者口径不同）"
-            + lag_note
+            f"**个股数据**截至 **{stock_date or '—'}**（仅代表最新一只；上方徽章为板块行情日期，两者口径不同）"
         )
+        # 滞后提示单独用 warning 醒目呈现（藏在 caption 里用户看不到）。
+        # 用「抽样落后占比」判断，而非最新一只日期——后者只要一只补到最新就掩盖整体陈旧。
+        try:
+            from data.build_stock_hist import stock_hist_is_stale
+            stale, ratio = stock_hist_is_stale()  # 抽样，进程内缓存，页面多次 rerun 成本极低
+            if stale and ratio >= 0.1:
+                st.warning(
+                    f"⚠️ **个股数据整体滞后**：抽样约 **{ratio:.0%}** 的个股最新日期早于"
+                    f"板块（{board_date or '目标交易日'}），翻倍股名单可能未反映最新行情，"
+                    "后台正按交易日逐步补齐。"
+                )
+        except Exception:  # noqa: BLE001
+            if stock_date and board_date and stock_date < board_date:
+                st.warning(
+                    f"⚠️ 个股数据（{stock_date}）比板块（{board_date}）滞后，名单可能未反映最新行情。"
+                )
 
     mapping = offline_sector_components([s["code"] for s in sectors])
     for i, sec in enumerate(sectors):

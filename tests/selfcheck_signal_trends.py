@@ -520,6 +520,12 @@ def test_cycle_index(tmp: str):
     check("榜单日期标注'个股数据'+口径说明",
           "个股数据" in src and "口径不同" in src and "滞后" in src,
           "源码缺少个股/板块日期口径标注")
+    # 滞后提示必须用「抽样落后占比」+ st.warning 醒目呈现——
+    # 只看索引 latest_date.max() 会被单只最新个股掩盖，用户反馈"没看到滞后提示"。
+    check("滞后提示用抽样落后占比+warning醒目显示",
+          "stock_hist_is_stale()" in src and "st.warning(" in src
+          and "整体滞后" in src,
+          "滞后提示退化成只看最新一只日期或藏在caption里")
 
 
 def test_fill_full_market(tmp: str):
