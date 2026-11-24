@@ -10,7 +10,9 @@ lxml>=4.9.0
 # （历史教训：>=1.36.0 在云端被装到不支持 components.html(key=...) 的旧版，
 #  以及回传非字符串值的版本，导致 TypeError）
 streamlit==1.59.2
-plotly>=5.18.0
+# 钉在 5.x：plotly 6.x 与 streamlit 1.59 的 heatmap 日期轴渲染不兼容
+# （横轴错显成 2000 年、图空白）。历史教训同 streamlit，勿改成无上限 >=。
+plotly>=5.18.0,<6.0.0
 baostock>=0.8.8
 scikit-learn>=1.3.0
 

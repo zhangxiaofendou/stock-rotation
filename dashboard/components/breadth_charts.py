@@ -31,6 +31,22 @@ def _window(window, n_dates):
     return max(1, min(w, n_dates)) if n_dates > 0 else 0
 
 
+def _date_axis(dates):
+    """把日期字符串转成 datetime.date，确保 Plotly 识别为日期轴。
+
+    2026-11-24 修复：用户截图里 heatmap 横轴显示成「Jan 2000 … Jan 2001」且图空白。
+    根因方向是 x 传字符串日期时 Plotly 6.x 未识别为日期轴、按 category 索引渲染出错。
+    改成显式 date 对象 + xaxis.type="date"，消除对字符串推断的依赖。
+    """
+    out = []
+    for d in dates:
+        try:
+            out.append(pd.Timestamp(d).date())
+        except Exception:  # noqa: BLE001
+            out.append(None)
+    return out
+
+
 def heatmap(code: str, window: int = 60):
     """1% 分箱热力图：颜色表示该涨跌幅箱内的股票占比。"""
     s = snap.get_sector(code)
@@ -43,7 +59,7 @@ def heatmap(code: str, window: int = 60):
         return None
     w = _window(window, len(dates))
     z = np.array(hist[-w:], dtype="float64").T  # 箱 × 日期
-    x = dates[-w:]
+    x = _date_axis(dates[-w:])
     fig = go.Figure(data=go.Heatmap(
         z=z, x=x, y=labels, colorscale=HEAT_SCALE, zmin=0,
         zmax=float(np.nanmax(z)) if np.isfinite(z).any() else 1,
@@ -54,6 +70,7 @@ def heatmap(code: str, window: int = 60):
         title=f"{snap.sector_name(code)} · 成分股涨跌幅分布（1% 分箱，近 {w} 个交易日）",
         xaxis_title="交易日", yaxis_title="涨跌幅区间",
         height=430, margin=dict(l=80, r=40, t=60, b=40),
+        xaxis=dict(type="date", tickformat="%Y-%m-%d"),
         yaxis=dict(tickmode="array", tickvals=labels[::3], ticktext=labels[::3]),
     )
     return fig
@@ -66,7 +83,7 @@ def trajectory(code: str, window: int = 120, show_market: bool = True):
     if not s or not dates:
         return None
     w = _window(window, len(dates))
-    x = dates[-w:]
+    x = _date_axis(dates[-w:])
     mkt = snap.market_series()
 
     def tail(key, scale=1.0):
@@ -89,6 +106,7 @@ def trajectory(code: str, window: int = 120, show_market: bool = True):
         title=f"{snap.sector_name(code)} · 成分股涨跌幅中位数轨迹（近 {w} 个交易日）",
         xaxis_title="交易日", yaxis_title="涨跌幅 (%)",
         height=360, margin=dict(l=60, r=40, t=60, b=40),
+        xaxis=dict(type="date", tickformat="%Y-%m-%d"),
         hovermode="x unified",
     )
     fig.add_hline(y=0, line_color="#B4B2A9", line_width=1)
@@ -102,7 +120,7 @@ def right_tail_chart(code: str, window: int = 120):
     if not s or not dates:
         return None
     w = _window(window, len(dates))
-    x = dates[-w:]
+    x = _date_axis(dates[-w:])
     mkt = snap.market_series()
     v = (s.get("r2") or [])[-w:]
     mv = (mkt.get("r2") or [])[-w:]
@@ -117,6 +135,7 @@ def right_tail_chart(code: str, window: int = 120):
         title=f"{snap.sector_name(code)} · 涨幅>2% 个股占比（近 {w} 个交易日）",
         xaxis_title="交易日", yaxis_title="占比 (%)",
         height=300, margin=dict(l=60, r=40, t=60, b=40), hovermode="x unified",
+        xaxis=dict(type="date", tickformat="%Y-%m-%d"),
     )
     return fig
 

@@ -135,6 +135,20 @@ def main():
     ck(fig is not None and fig.data[0].z.shape[0] == nb, "热力图纵轴=分箱数")
     ck(charts.trajectory(k0, 120) is not None, "中位数轨迹可生成")
     ck(charts.right_tail_chart(k0, 120) is not None, "右尾占比图可生成")
+    # 2026-11-24 修复：横轴曾错显成 2000 年（字符串日期被 Plotly 6.x 误判）。
+    # 三张图的 x 必须是 date 对象、xaxis.type=date，杜绝日期轴推断出错。
+    for _fn, _name in ((lambda: charts.heatmap(k0, 7), "热力图"),
+                       (lambda: charts.trajectory(k0, 7), "中位数轨迹"),
+                       (lambda: charts.right_tail_chart(k0, 7), "右尾图")):
+        _f = _fn()
+        _j = _f.to_plotly_json() if _f is not None else {}
+        _x = (_j.get("data") or [{}])[0].get("x") or []
+        _ok = (bool(_x) and hasattr(_x[0], "year")
+               and (_j.get("layout", {}).get("xaxis", {}).get("type") == "date"))
+        ck(_ok, f"{_name}横轴为date类型（防2000年错乱）")
+    # plotly 必须钉在 5.x（6.x 与该渲染路径不兼容）
+    _req = (ROOT / "requirements.txt").read_text(encoding="utf-8")
+    ck("<6.0.0" in _req and "plotly" in _req, "requirements钉plotly<6")
     tdf = charts.shape_transitions()
     need = {"板块代码", "板块", "分布位置", "近期方向", "中位数(%)",
             "3日变化(pct)", "涨幅>2%占比(%)", "样本数"}
