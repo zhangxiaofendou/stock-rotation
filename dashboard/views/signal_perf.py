@@ -146,24 +146,27 @@ def _render_breadth_header():
     return True
 
 
-def _render_breadth_heatmap():
+def _render_breadth_heatmap(code=None, window=None, select=True, show_header=True):
+    """分布热力。select=False 时用外部传入的 code/window（合并页共用一次选择）。"""
     st.subheader("分布热力 · 1% 分箱")
-    render_src_badge("derived", base=["ths_kline"])
-    if not _render_breadth_header():
-        return
-    codes = snap.sector_codes()
-    if not codes:
-        st.info("快照中没有可用板块。")
-        return
-    c1, c2 = st.columns([3, 1])
-    with c1:
-        code = st.selectbox(
-            "板块", codes, key="breadth_heat_sector",
-            format_func=lambda c: f"{snap.sector_name(c)}（{c}）",
-        )
-    with c2:
-        window = st.selectbox("窗口", [7, 40, 60, 120, 250], index=0,
-                              format_func=lambda x: f"近 {x} 日", key="breadth_heat_window")
+    if show_header:
+        render_src_badge("derived", base=["ths_kline"])
+        if not _render_breadth_header():
+            return
+    if select:
+        codes = snap.sector_codes()
+        if not codes:
+            st.info("快照中没有可用板块。")
+            return
+        c1, c2 = st.columns([3, 1])
+        with c1:
+            code = st.selectbox(
+                "板块", codes, key="breadth_heat_sector",
+                format_func=lambda c: f"{snap.sector_name(c)}（{c}）",
+            )
+        with c2:
+            window = st.selectbox("窗口", [7, 40, 60, 120, 250], index=0,
+                                  format_func=lambda x: f"近 {x} 日", key="breadth_heat_window")
     fig = charts.heatmap(code, window)
     if fig is None:
         st.info("该板块暂无分布数据。")
@@ -175,24 +178,27 @@ def _render_breadth_heatmap():
     )
 
 
-def _render_breadth_trajectory():
+def _render_breadth_trajectory(code=None, window=None, select=True, show_header=True):
+    """形态轨迹。select=False 时用外部传入的 code/window（合并页共用一次选择）。"""
     st.subheader("形态轨迹 · 中位数与右尾占比")
-    render_src_badge("derived", base=["ths_kline"])
-    if not _render_breadth_header():
-        return
-    codes = snap.sector_codes()
-    if not codes:
-        st.info("快照中没有可用板块。")
-        return
-    c1, c2 = st.columns([3, 1])
-    with c1:
-        code = st.selectbox(
-            "板块", codes, key="breadth_traj_sector",
-            format_func=lambda c: f"{snap.sector_name(c)}（{c}）",
-        )
-    with c2:
-        window = st.selectbox("窗口", [7, 60, 120, 250], index=0,
-                              format_func=lambda x: f"近 {x} 日", key="breadth_traj_window")
+    if show_header:
+        render_src_badge("derived", base=["ths_kline"])
+        if not _render_breadth_header():
+            return
+    if select:
+        codes = snap.sector_codes()
+        if not codes:
+            st.info("快照中没有可用板块。")
+            return
+        c1, c2 = st.columns([3, 1])
+        with c1:
+            code = st.selectbox(
+                "板块", codes, key="breadth_traj_sector",
+                format_func=lambda c: f"{snap.sector_name(c)}（{c}）",
+            )
+        with c2:
+            window = st.selectbox("窗口", [7, 60, 120, 250], index=0,
+                                  format_func=lambda x: f"近 {x} 日", key="breadth_traj_window")
     fig = charts.trajectory(code, window)
     if fig:
         st.plotly_chart(fig, width="stretch", key="breadth_trajectory")
@@ -205,11 +211,13 @@ def _render_breadth_trajectory():
     )
 
 
-def _render_breadth_transitions():
+def _render_breadth_transitions(show_header=True):
+    """形态迁移（全板块清单）。show_header=False 时由合并页统一显示口径说明。"""
     st.subheader("形态迁移 · 全板块清单")
-    render_src_badge("derived", base=["ths_kline"])
-    if not _render_breadth_header():
-        return
+    if show_header:
+        render_src_badge("derived", base=["ths_kline"])
+        if not _render_breadth_header():
+            return
     df = charts.shape_transitions()
     if df.empty:
         st.info("暂无形态数据（快照缺失或历史长度不足）。")
@@ -234,8 +242,42 @@ def _render_breadth_transitions():
     )
 
 
+def _render_breadth_combined():
+    """分布热力 + 形态轨迹 + 形态迁移 合并为一页（2026-11-25 用户要求）。
+
+    痛点：原三个页签各有一个「板块」选择框，切换页签就要重新选板块，很烦。
+    现在顶部只选一次板块/窗口，往下滚动依次看三块内容，不用切页签。
+    """
+    render_src_badge("derived", base=["ths_kline"])
+    if not _render_breadth_header():
+        return
+    codes = snap.sector_codes()
+    if not codes:
+        st.info("快照中没有可用板块。")
+        return
+    # 共享一次选择：板块 + 窗口（三块内容共用）
+    st.markdown("##### 选择板块与窗口（下方三块内容共用）")
+    c1, c2 = st.columns([3, 1])
+    with c1:
+        code = st.selectbox(
+            "板块", codes, key="breadth_combined_sector",
+            format_func=lambda c: f"{snap.sector_name(c)}（{c}）",
+        )
+    with c2:
+        window = st.selectbox("窗口", [7, 40, 60, 120, 250], index=0,
+                              format_func=lambda x: f"近 {x} 日", key="breadth_combined_window")
+    st.divider()
+    # 三块内容依次纵向展示，各自图 key 不同（避免 DuplicateElementID）
+    _render_breadth_heatmap(code=code, window=window, select=False, show_header=False)
+    st.divider()
+    _render_breadth_trajectory(code=code, window=window, select=False, show_header=False)
+    st.divider()
+    # 形态迁移是全板块清单，不依赖上面选的板块；保留自己的位置/方向筛选
+    _render_breadth_transitions(show_header=False)
+
+
 def render():
-    """板块生态观察主入口（2026-11-22：仅保留描述性视图 + 新闻对账）。"""
+    """板块生态观察主入口（2026-11-25：描述性三页签合并为一页）。"""
     st.title("🔬 板块生态观察")
     st.caption(
         "板块内成分股涨跌幅分布，纯描述性呈现变化过程，不排序、不打分、不含预测含义。"
@@ -243,9 +285,9 @@ def render():
     )
 
     from dashboard.components.nav_state import persistent_tabs
-    # 2026-11-22 用户要求：移除 4 个账本页签（绩效总览/路径分析/信号明细/失效预警）
-    # 及其每日更新步骤，仅保留不依赖账本的 4 个页签。
-    tabs = ["新闻对账", "分布热力", "形态轨迹", "形态迁移"]
+    # 2026-11-25 用户要求：分布热力/形态轨迹/形态迁移 三页签合并为一页
+    # （共用一次板块选择，不用切来切去）。仅保留「新闻对账 + 分布与形态」两个页签。
+    tabs = ["新闻对账", "分布与形态"]
     active = persistent_tabs("signal_perf_tab", tabs)
 
     # 页签访问埋点（2026-11-22）：每会话每页签只记一次
@@ -262,12 +304,6 @@ def render():
     if active == "新闻对账":
         _render_news_recon()
         return
-    if active == "分布热力":
-        _render_breadth_heatmap()
-        return
-    if active == "形态轨迹":
-        _render_breadth_trajectory()
-        return
-    if active == "形态迁移":
-        _render_breadth_transitions()
+    if active == "分布与形态":
+        _render_breadth_combined()
         return

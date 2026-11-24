@@ -1161,7 +1161,7 @@ def main():
             from dashboard.components.page_visit_tracker import render_activity_report
             _known_pages = ["市场温度计", "板块轮动监控", "持仓管理"]
             _known_pages += ["板块生态观察/" + t
-                             for t in ("新闻对账", "分布热力", "形态轨迹", "形态迁移")]
+                             for t in ("新闻对账", "分布与形态")]
             with st.expander("📅 页面活跃度（30 天未用会列出）", expanded=False):
                 render_activity_report(_known_pages, threshold_days=30)
         except Exception:  # noqa: BLE001

@@ -160,7 +160,7 @@ def main():
 
     # ---- 5 页面源码 ----
     page = (ROOT / "dashboard" / "views" / "signal_perf.py").read_text(encoding="utf-8")
-    for t in ["新闻对账", "分布热力", "形态轨迹", "形态迁移"]:
+    for t in ["新闻对账", "分布与形态"]:
         ck(f'"{t}"' in page, "页面含页签 %s" % t)
     # 2026-11-22：4 个账本页签已移除。解析 tabs 实际列表 + 检查分发判断。
     import re as _re

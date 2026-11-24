@@ -19,9 +19,12 @@ import unittest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-TABS = ["新闻对账", "分布热力", "形态轨迹", "形态迁移"]
-DESCRIPTIVE = {"分布热力", "形态轨迹", "形态迁移"}
-REMOVED = ["绩效总览", "路径分析", "信号明细", "失效预警"]
+# 2026-11-25：三个描述性页签合并为「分布与形态」一页（共用一次板块选择）
+TABS = ["新闻对账", "分布与形态"]
+DESCRIPTIVE = {"分布与形态"}
+# 旧的三页签 + 四个账本页签都必须从 tabs 消失（防假绿）
+REMOVED = ["绩效总览", "路径分析", "信号明细", "失效预警",
+           "分布热力", "形态轨迹", "形态迁移"]
 
 
 class TabRenderTest(unittest.TestCase):
@@ -100,6 +103,19 @@ class TabRenderTest(unittest.TestCase):
         dispatch = [ln for ln in src.splitlines()
                     if re.search(r'active\s*==\s*"(绩效总览|路径分析|信号明细|失效预警)"', ln)]
         self.assertEqual(dispatch, [], f"仍有账本页签分发: {dispatch[:1]}")
+
+    def test_breadth_combined_shares_one_selector(self):
+        """防退化：合并页必须共用一次板块选择，不再每块内容各选一次。"""
+        import re as _re
+        src = open(os.path.join(ROOT, "dashboard/views/signal_perf.py"),
+                   encoding="utf-8").read()
+        self.assertIn("_render_breadth_combined", src, "缺少合并渲染函数")
+        # 合并页只有 breadth_combined_sector 一个板块选择框；
+        # 旧的 breadth_heat_sector / breadth_traj_sector 不再被分发调用
+        self.assertIn('key="breadth_combined_sector"', src, "合并页缺少共享板块选择器")
+        m = _re.search(r"if active == \"分布与形态\":\s*\n\s*(\w+\(\))", src)
+        self.assertTrue(m and m.group(1) == "_render_breadth_combined()",
+                        "分发未指向合并页")
 
     def test_pipeline_no_longer_updates_ledger(self):
         """防假绿：管线不得再调用已删除的两步（否则每天仍白等45秒）。"""

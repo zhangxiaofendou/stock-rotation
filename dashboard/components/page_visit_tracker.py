@@ -16,7 +16,7 @@
 
 数据格式：
   {"version": 1, "items": {"市场温度计": {"last_seen": "...", "count": 5, "first_seen": "..."},
-                            "板块生态观察/分布热力": {...}}}
+                            "板块生态观察/分布与形态": {...}}}
 """
 from __future__ import annotations
 
