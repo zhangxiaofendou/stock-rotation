@@ -99,6 +99,39 @@ def _write_applied_manifest(m: dict) -> None:
         pass
 
 
+def _seed_names(parts: list) -> dict:
+    """从种子包分卷中读出名称表 {code: name}（名称表只在一卷里）。"""
+    for part in parts:
+        try:
+            with zipfile.ZipFile(part, "r") as z:
+                if _ZIP_NAMES in z.namelist():
+                    return json.loads(z.read(_ZIP_NAMES).decode("utf-8"))
+        except Exception:  # noqa: BLE001
+            continue
+    return {}
+
+
+def _names_stale(names_path: Path, seed_n: dict) -> bool:
+    """现有名称表是否残缺（相对种子包）。
+
+    2026-11-28 根因：云端持久卷残留早期残缺 stock_names.json（部分个股无名字，
+    翻倍股卡片显示「300290（300290）」）。旧逻辑 `need_names = not names_path.exists()`
+    只看文件存在与否 → 残缺旧表永远挡住种子包的新表。这里改成对比内容：
+    现有表条数 < 种子表的 80% 即判过时（留出少量正常波动空间）。
+    """
+    try:
+        if not seed_n:
+            return False  # 种子包无名称表，无从判定，保守不覆盖
+        if not names_path.exists():
+            return True
+        cur = json.loads(names_path.read_text(encoding="utf-8"))
+        if not isinstance(cur, dict) or not cur:
+            return True
+        return len(cur) < len(seed_n) * 0.8
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def build_seed_zip(dest_dir: Path = None) -> dict:
     """扫描本地个股缓存，生成分卷种子包。返回统计字典。
 
@@ -258,7 +291,11 @@ def restore_seed_if_needed(force: bool = False) -> dict:
         # 显式传持久卷路径：cycle_index_stale 默认读模块常量，测试/云端会读错目录。
         need_index = force or not idx_path.exists() \
             or cycle_index_stale(idx_path, stock_dir)
-        need_names = force or not names_path.exists()
+        # 2026-11-28：名称表按「内容是否残缺」判定，而非仅看文件是否存在——
+        # 云端残留的旧残缺 stock_names.json 会挡住种子包新表，导致翻倍股显示代码无名字。
+        # 先读一次种子名称表（只在一卷），判定与写入共用，避免重复读盘
+        seed_names_all = _seed_names(parts)
+        need_names = force or _names_stale(names_path, seed_names_all) or overwrite
         if not (need_stocks or need_index or need_names):
             result["total"] = existing
             return result
@@ -281,9 +318,21 @@ def restore_seed_if_needed(force: bool = False) -> dict:
                         idx_path.write_bytes(z.read(name))
                         result["index"] = True
                         need_index = False    # 覆盖一次即可，避免跨卷重复写
-                    elif name == _ZIP_NAMES and need_names and not names_path.exists():
+                    elif name == _ZIP_NAMES and need_names:
+                        # 2026-11-28：去掉 `not names_path.exists()` 限制——残缺旧表挡住新表。
+                        # 合并策略：种子表打底 + 现有表覆盖（云端可能抓到更新的名字），
+                        # 既不丢云端的新名字，又能补齐种子表里缺失的（如 300290/300277）。
                         names_path.parent.mkdir(parents=True, exist_ok=True)
-                        names_path.write_bytes(z.read(name))
+                        merged = dict(seed_names_all)  # 种子表打底（已在函数开头读一次）
+                        if names_path.exists():
+                            try:
+                                cur = json.loads(names_path.read_text(encoding="utf-8"))
+                                if isinstance(cur, dict):
+                                    merged.update(cur)  # 云端现有值优先
+                            except Exception:  # noqa: BLE001
+                                pass
+                        names_path.write_text(
+                            json.dumps(merged, ensure_ascii=False), encoding="utf-8")
                         result["names"] = True
             result["parts"] += 1
 

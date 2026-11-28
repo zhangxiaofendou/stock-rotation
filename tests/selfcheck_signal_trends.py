@@ -704,6 +704,27 @@ def test_seed_package(tmp: str):
         check("再次调用幂等（skip，无重复写盘）",
               r2["status"] == "skip" and r2["restored"] == 0, str(r2))
 
+        # 2026-11-28 根因回归：云端残留「残缺名称表」→ 必须被种子包补齐。
+        # 场景：种子包名称表含 6 只，云端持久卷那份只剩 1 只（模拟翻倍股显示代码没名字）。
+        # 旧逻辑 need_names=not exists → 文件存在就不补，残缺永远修不好。
+        (cloud / "stock_names.json").write_text(
+            json.dumps({"600001": "翻倍甲"}, ensure_ascii=False), encoding="utf-8")
+        # 构造一个「名称表齐全」的种子包：直接改现有分卷里那卷的 names 不现实，
+        # 改为单独 mock _seed_names 返回齐全表（单元级验证 _names_stale + 合并写入）。
+        full_names = {f"60000{i}": f"翻倍{i}" for i in range(1, 7)}
+        with mock.patch.object(seed, "PARQUET_DIR", c_parquet), \
+             mock.patch.object(seed, "PERSIST_DIR", cloud), \
+             mock.patch.object(seed, "SEED_DIR", seed_dir), \
+             mock.patch.object(seed, "_seed_names", return_value=full_names):
+            r3 = seed.restore_seed_if_needed()
+            merged = json.loads((cloud / "stock_names.json").read_text(encoding="utf-8"))
+        check("残缺名称表被判定过时并触发补齐",
+              r3["names"] is True, str(r3))
+        check("残缺名称表补齐全部代码（翻倍股不再只显示代码）",
+              all(f"60000{i}" in merged for i in range(1, 7)), str(merged))
+        check("名称合并保留云端已有值（不被种子覆盖）",
+              merged.get("600001") == "翻倍甲", str(merged.get("600001")))
+
 
 def test_zoom():
     """小图默认紧凑；点「🔍 放大」才弹大图（按钮未点击时不得弹窗）。"""
