@@ -347,7 +347,11 @@ def _render_market_overview():
                          "color": STATE_COLORS.get(stt, "#9E9E9E"), "sectors": sectors_text})
         return data
 
-    def _render_dist_charts(dist_data, title):
+    def _render_dist_charts(dist_data, title, key_suffix="single"):
+        """渲染状态分布柱图+饼图。key_suffix 必须按版本区分——
+        双版本并排时本函数被调用两次，写死 key 会触发 StreamlitDuplicateElementKey
+        （2026-11-28 云端报错 mt_state_dist 重复）。
+        """
         st.markdown(f"**{title}**")
         dist_df = pd.DataFrame(dist_data)
         fig_dist = go.Figure()
@@ -360,7 +364,7 @@ def _render_market_overview():
         ))
         fig_dist.update_layout(height=350, margin={"l": 10, "r": 10, "t": 10, "b": 60},
                                xaxis={"tickangle": 30}, yaxis_title="板块数量")
-        st.plotly_chart(fig_dist, width="stretch", key="mt_state_dist")
+        st.plotly_chart(fig_dist, width="stretch", key=f"mt_state_dist_{key_suffix}")
         pie_df = dist_df[dist_df["count"] > 0]
         fig_pie = px.pie(
             pie_df, values="count", names="state",
@@ -373,7 +377,7 @@ def _render_market_overview():
             customdata=[[s] for s in pie_df["sectors"]],
             hovertemplate=("<b>%{label}</b><br>板块数：%{value}（%{percent}）<br>"
                            "行业（最近交易日涨幅）：<br>%{customdata[0]}<extra></extra>"))
-        st.plotly_chart(fig_pie, width="stretch", key="mt_state_pie")
+        st.plotly_chart(fig_pie, width="stretch", key=f"mt_state_pie_{key_suffix}")
     if len(_loaded) >= 8:
         (market_status, state_df, state_dist, up_count, down_count,
          flat_count, group_stats, breadth_lists) = _loaded[:8]
@@ -493,11 +497,14 @@ def _render_market_overview():
     if dual_mode() and "raw_state" in state_df.columns:
         c1, c2 = st.columns(2)
         with c1:
-            _render_dist_charts(_build_dist_from_state_df(state_df, "state", pct_map), "✅ 已确认（平滑后）")
+            _render_dist_charts(_build_dist_from_state_df(state_df, "state", pct_map),
+                                "✅ 已确认（平滑后）", key_suffix="confirmed")
         with c2:
-            _render_dist_charts(_build_dist_from_state_df(state_df, "raw_state", pct_map), "🔶 原始 · 未防抖")
+            _render_dist_charts(_build_dist_from_state_df(state_df, "raw_state", pct_map),
+                                "🔶 原始 · 未防抖", key_suffix="raw")
     elif state_dist:
-        _render_dist_charts(_build_dist_from_dict(state_dist, pct_map), "九宫格状态分布")
+        _render_dist_charts(_build_dist_from_dict(state_dist, pct_map),
+                            "九宫格状态分布", key_suffix="single")
 
     # ================================================================
     # 风格雷达：板块组强弱统计

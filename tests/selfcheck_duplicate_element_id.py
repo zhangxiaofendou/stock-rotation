@@ -154,5 +154,22 @@ class PortfolioGridKeyTest(unittest.TestCase):
             self.assertTrue(k, "甘特图 key 不应为空")
 
 
+class MarketTempDistKeyTest(unittest.TestCase):
+    """5. 市场温度计状态分布图：双版本并排不能写死 key（2026-11-28 云端报错）。"""
+
+    def test_dist_charts_uses_version_suffix(self):
+        src = open(os.path.join(ROOT, "dashboard/views/market_temp.py"),
+                   encoding="utf-8").read()
+        # 旧写法（写死 key）必须消失——双版本渲染两次必报 DuplicateElementKey
+        self.assertNotIn('key="mt_state_dist"', src, "状态分布柱图写死了 key")
+        self.assertNotIn('key="mt_state_pie"', src, "状态分布饼图写死了 key")
+        # 新写法：两个图的 key 都带版本后缀
+        self.assertIn('key=f"mt_state_dist_{key_suffix}"', src, "柱图 key 缺版本后缀")
+        self.assertIn('key=f"mt_state_pie_{key_suffix}"', src, "饼图 key 缺版本后缀")
+        # 双版本调用处必须传不同后缀
+        self.assertIn('key_suffix="confirmed"', src, "已确认版未传后缀")
+        self.assertIn('key_suffix="raw"', src, "原始版未传后缀")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
