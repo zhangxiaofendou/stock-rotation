@@ -1043,7 +1043,7 @@ def main():
         page = persistent_radio(
             "page",
             # 2026-11-22 用户要求移除「策略研究」「盘后报告」页面
-            ["市场温度计", "板块轮动监控", "持仓管理", "板块生态观察"],
+            ["市场温度计", "板块轮动监控", "持仓管理", "板块生态观察", "底背离跟踪"],
             label="导航菜单",
             default="持仓管理",
         )
@@ -1159,7 +1159,7 @@ def main():
         # 页面活跃度报告（2026-11-22）：哪些页面长期未使用，可据此精简
         try:
             from dashboard.components.page_visit_tracker import render_activity_report
-            _known_pages = ["市场温度计", "板块轮动监控", "持仓管理"]
+            _known_pages = ["市场温度计", "板块轮动监控", "持仓管理", "底背离跟踪"]
             _known_pages += ["板块生态观察/" + t
                              for t in ("新闻对账", "分布与形态")]
             with st.expander("📅 页面活跃度（30 天未用会列出）", expanded=False):
@@ -1216,6 +1216,9 @@ def main():
     elif page in ("板块生态观察", "信号绩效"):
         # 「信号绩效」保留兼容：旧书签 / 旧 URL query 参数仍可打开合并后的页面
         from dashboard.views.signal_perf import render
+        render()
+    elif page == "底背离跟踪":
+        from dashboard.views.double_off import render
         render()
 
     # 盘中实时自动刷新已下放到 _render_realtime_ticker_fragment（fragment 局部重跑），

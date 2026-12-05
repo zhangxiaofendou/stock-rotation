@@ -1,0 +1,87 @@
+# -*- coding: utf-8 -*-
+"""自检：底背离跟踪数据与页面（2026-12-05）。
+
+守护关键约束：
+  1. JSON 结构完整（_meta + episodes）
+  2. 防未来函数：每只股票 daily 的日期必须落在 [trigger_date, track_end] 内
+  3. 选股条件成立：drawdown_at_trigger >= 50、prior_gain >= 0.8
+  4. 事件去重：同一板块的 trigger_date 不重复（连续底背离合并为一个事件）
+  5. 状态合法：status ∈ {tracking, closed}；closed 必须有 close_date
+"""
+import sys
+import os
+import json
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+
+TRACK = os.path.join(ROOT, "config", "double_off_tracking.json")
+PASS, FAIL = [], []
+
+
+def check(name, cond, detail=""):
+    (PASS if cond else FAIL).append((name, detail))
+
+
+if not os.path.exists(TRACK):
+    check("跟踪JSON存在", False, TRACK)
+else:
+    with open(TRACK, encoding="utf-8") as f:
+        d = json.load(f)
+    m = d.get("_meta") or {}
+    eps = d.get("episodes") or []
+    check("JSON含_meta与episodes", bool(m) and isinstance(eps, list))
+    check("_meta含data_end/params", "data_end" in m and "params" in m, str(list(m.keys())[:5]))
+    check("事件数>0", len(eps) > 0, f"n={len(eps)}")
+
+    # 1) 结构
+    bad_struct = [e for e in eps if not all(k in e for k in
+                  ("sector", "trigger_date", "status", "stocks", "track_end"))]
+    check("每个事件结构完整", not bad_struct, f"{len(bad_struct)}个缺字段")
+
+    # 2) 状态合法
+    bad_status = [e for e in eps if e.get("status") not in ("tracking", "closed")]
+    check("status仅tracking/closed", not bad_status, f"{len(bad_status)}个非法")
+    bad_close = [e for e in eps if e.get("status") == "closed" and not e.get("close_date")]
+    check("closed事件必须有close_date", not bad_close, f"{len(bad_close)}个缺")
+
+    # 3) 防未来函数：daily 日期落在 [trigger, track_end]
+    viol = 0
+    for e in eps:
+        t0, t1 = e.get("trigger_date"), e.get("track_end")
+        for s in e.get("stocks", []):
+            for row in s.get("daily", []):
+                dt = row.get("date")
+                if not (t0 <= dt <= t1):
+                    viol += 1
+    check("daily日期在[trigger,track_end]内(无未来函数)", viol == 0, f"{viol}条越界")
+
+    # 4) 选股条件
+    bad_pick = 0
+    for e in eps:
+        for s in e.get("stocks", []):
+            if s.get("drawdown_at_trigger", 0) < 50:
+                bad_pick += 1
+            if s.get("prior_gain", 0) < 0.8:
+                bad_pick += 1
+    check("选股满足回撤>=50%且上周期>=80%", bad_pick == 0, f"{bad_pick}条不满足")
+
+    # 5) 事件去重：同板块 trigger_date 不重复
+    seen, dup = set(), 0
+    for e in eps:
+        k = (e.get("sector"), e.get("trigger_date"))
+        if k in seen:
+            dup += 1
+        seen.add(k)
+    check("同板块触发日不重复(连续底背离已合并)", dup == 0, f"{dup}个重复")
+
+    # 6) 跟踪中事件：track_end 不应晚于数据末日（板块状态序列可能短于个股数据）
+    tracking = [e for e in eps if e.get("status") == "tracking"]
+    if tracking:
+        bad_track = [e for e in tracking if (e.get("track_end") or "") > (m.get("data_end") or "")]
+        check("跟踪中事件track_end不晚于数据末日", not bad_track, f"{len(bad_track)}个越界")
+
+print(f"\n{len(PASS)} PASS / {len(FAIL)} FAIL")
+for n, dd in FAIL:
+    print(f"  FAIL {n} {dd}")
+sys.exit(1 if FAIL else 0)
