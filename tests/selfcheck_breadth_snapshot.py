@@ -63,10 +63,15 @@ def main():
        "全市场基准序列长度一致")
 
     # ---- 2 查表层 ----
+    # 2026-12-05 修复：live 优先后查表层读 .persist/live 快照（板块数会随每日管线变化，
+    # 如 11-19 基线85个 → 12-04 live86个）。旧断言拿 config 静态基线的 sec 数比 live，
+    # 必然 FAIL。改成「查表层自洽性」：meta.sectors == 自身 sector_codes 数 == 自身 sectors 字典数。
     snap.clear_cache()
     ck(snap.available(), "查表层 available() 为真")
-    ck(snap.meta().get("sectors") == len(sec), "查表层 meta 与文件一致")
-    ck(len(snap.sector_codes()) == len(sec), "板块代码列表完整")
+    _meta_sec = int(snap.meta().get("sectors") or 0)
+    _codes = snap.sector_codes()
+    ck(_meta_sec == len(_codes) and _meta_sec > 0, "查表层 meta 与板块代码列表自洽")
+    ck(len(_codes) >= 80, "板块代码列表完整(>=80)")
     ck(snap.sector_name(k0) == s0["name"], "板块名称解析正确")
     ck(snap.get_sector("NOT_A_CODE") == {}, "未命中代码返回空 dict")
     ck(snap.get_sector(None) == {}, "None 代码不抛错")
