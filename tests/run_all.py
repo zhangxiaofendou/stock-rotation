@@ -68,6 +68,7 @@ SUITES = [
     ("部署版本角标+名称归一化兜底", "tests/selfcheck_version_and_normalized_match.py"),
     ("买入持有行业走势+周期翻倍个股", "tests/selfcheck_signal_trends.py"),
     ("个股突破信号回测口径+追涨证伪", "tests/selfcheck_breakout_signal.py"),
+    ("板块带动/抗跌信号过滤口径", "tests/selfcheck_stock_start.py"),
     ("akshare 接口改名兼容（1.20.44+）", "tests/selfcheck_akshare_rename.py"),
     ("禁止撞标准库文件名", "tests/selfcheck_no_stdlib_shadow.py"),
     ("板块分布快照与描述性页签", "tests/selfcheck_breadth_snapshot.py"),
