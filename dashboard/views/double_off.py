@@ -194,7 +194,6 @@ def build_stock_rows(stocks, my_stocks):
         cum = _cum_pct(s.get("daily"))
         rows.append({
             "个股": f"{'💼 ' if held else ''}{s.get('name')}（{s.get('code')}）",
-            "我的持仓": "💼 持有" if held else "",
             "上周期涨幅": f"{s.get('prior_gain', 0) * 100:.0f}%",
             "前高日": s.get("prior_peak_date"),
             "触发日回撤": f"{s.get('drawdown_at_trigger', 0):.0f}%",

@@ -122,8 +122,9 @@ else:
         ]
         r = build_stock_rows(fake_stocks, my_stocks={"600002"})
         check("持仓个股排到表格最前", r[0]["个股"].endswith("600002）"), str([x["个股"] for x in r]))
-        check("持仓个股带💼标记", "💼" in r[0]["个股"] and r[0]["我的持仓"] == "💼 持有", str(r[0]))
-        check("非持仓个股无标记", "💼" not in r[1]["个股"] and r[1]["我的持仓"] == "", str(r[1]))
+        check("持仓个股带💼标记", "💼" in r[0]["个股"], str(r[0]))
+        check("非持仓个股无标记", "💼" not in r[1]["个股"], str(r[1]))
+        check("无冗余的『我的持仓』列", "我的持仓" not in r[0], str(list(r[0].keys())))
     except Exception as e:  # noqa: BLE001
         check("个股持仓标记可运行", False, f"{type(e).__name__}: {str(e)[:100]}")
 
