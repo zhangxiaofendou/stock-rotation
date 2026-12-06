@@ -546,35 +546,8 @@ def _render_positions(service: PortfolioHoldings):
     c4.metric("浮盈亏", _fmt_cny(total_profit) if total_profit is not None else "暂无行情", f"{profit_pct:+.2f}%" if profit_pct is not None else None)
     c5.metric("覆盖行业", f"{summary['sector_count']} 个")
     st.caption("成本和成交来自你的持仓账本；现价、浮盈亏来自公共实时行情快照，行情获取失败时不替代真实成交数据。")
-
-    table = display.copy()
-    table["现价"] = table["market_price"].map(lambda x: f"¥{x:,.2f}" if pd.notna(x) else "暂无")
-    table["浮盈亏"] = table["profit_amount"].map(lambda x: f"¥{x:,.2f}" if pd.notna(x) else "暂无")
-    table["收益率"] = table["profit_pct"].map(lambda x: f"{x:+.2f}%" if pd.notna(x) else "暂无")
-    table["目标仓位"] = table["target_weight"].map(lambda x: f"{x:.1%}" if pd.notna(x) else "—")
-    table["止损价"] = table["stop_loss"].map(lambda x: f"{x:.2f}" if pd.notna(x) else "—")
-    # 申万行业：只读离线快照，独立于「所属行业」(东财口径 → 881xxx 状态机)
-    table["申万行业"] = table["security_code"].astype(str).map(format_sw_industry)
-    table = table.rename(columns={
-        "security_code": "代码", "security_name": "名称", "asset_type": "类型",
-        "sector_name": "所属行业", "quantity": "持仓数量", "avg_cost": "平均成本",
-        "cost_amount": "成本金额", "opened_date": "首次建仓日", "note": "备注",
-    })
-    st.dataframe(
-        table[["代码", "名称", "类型", "所属行业", "申万行业", "持仓数量", "平均成本", "现价", "成本金额", "浮盈亏", "收益率", "目标仓位", "止损价", "首次建仓日", "备注"]],
-        hide_index=True, width="stretch",
-        column_config={
-            "平均成本": st.column_config.NumberColumn(format="¥%.4f"),
-            "成本金额": st.column_config.NumberColumn(format="¥%.2f"),
-            "持仓数量": st.column_config.NumberColumn(format="%.4f"),
-        },
-    )
-    st.caption(
-        "「所属行业」是东财口径（用于 881xxx 板块状态机）；「申万行业」是独立的只读展示。"
-        "无标记 = 申万官方分类（成分截至 2021-12-13）；带「≈」= 北交所/B股/新股等未收录标的，"
-        "由东财行业名推算，非申万官方分类（5 折验证：一级 98.7%、二级 97.8%，低置信二级不显示）；"
-        "ETF 等无行业分类的显示「—」。"
-    )
+    # 2026-12-06 用户要求「上下两个表合并」：持仓明细不再单独渲染，
+    # 明细字段并入下方「持仓分析与决策优先级」表（见 _render_position_analysis），一处看全。
     with st.expander("✏️ 修改标的元数据（不新增交易）", expanded=False):
         edit_code = st.selectbox("选择标的", positions["security_code"].astype(str).tolist(), format_func=lambda c: f"{c} ｜ {positions.loc[positions['security_code'].astype(str) == c, 'security_name'].iloc[0]}")
         current = positions[positions["security_code"].astype(str) == str(edit_code)].iloc[0]
@@ -601,6 +574,59 @@ def _render_positions(service: PortfolioHoldings):
     return positions, quotes
 
 
+def _build_merged_view(analysis: pd.DataFrame, use_dual: bool) -> pd.DataFrame:
+    """把「持仓明细」与「决策优先级」两表字段合并为一张表（2026-12-06）。
+
+    纯函数、无 Streamlit 依赖，便于自检直接验证。顺序：决策 → 持仓 → 行业 → 分析；
+    「行业代码」并入所属行业显示（减少重复列）。
+    """
+    has_raw = "raw_sector_state" in analysis.columns
+    show_cols = ["priority", "security_code", "security_name", "asset_type",
+                 "quantity", "avg_cost", "market_price", "profit_amount", "profit_pct",
+                 "target_weight", "stop_loss", "sector_name", "sector_code", "sector_state"]
+    if use_dual and has_raw:
+        show_cols.insert(-1, "raw_sector_state")
+    show_cols += ["action", "reason", "opened_date", "note"]
+    show_cols = [c for c in show_cols if c in analysis.columns]  # 容错：缺列不炸
+    view = analysis[show_cols].copy()
+
+    # 成本金额（analysis 源自 positions，未含此派生列，现算）
+    if "quantity" in view and "avg_cost" in view:
+        view.insert(5, "成本金额", view["quantity"] * view["avg_cost"])
+    # 申万行业（只读离线快照，独立于东财口径的所属行业）——放到所属行业前
+    if "sector_name" in view.columns:
+        _pos = list(view.columns).index("sector_name")
+        view.insert(_pos, "申万行业", view["security_code"].astype(str).map(format_sw_industry))
+    else:
+        view["申万行业"] = view["security_code"].astype(str).map(format_sw_industry)
+    # 行业代码并入所属行业，去掉独立列（减少重复）
+    if "sector_code" in view:
+        view["sector_name"] = view.apply(
+            lambda r: f"{r['sector_name']} ({r['sector_code']})"
+            if pd.notna(r.get("sector_code")) and str(r.get("sector_code")) not in ("", "nan")
+            else str(r.get("sector_name") or "—"), axis=1)
+        view = view.drop(columns=["sector_code"])
+
+    ren = {
+        "priority": "优先级", "security_code": "代码", "security_name": "名称",
+        "asset_type": "类型", "quantity": "持仓数量", "avg_cost": "平均成本",
+        "market_price": "现价", "profit_amount": "浮盈亏", "profit_pct": "收益率",
+        "target_weight": "目标仓位", "stop_loss": "止损价",
+        "sector_state": "确认版状态" if (use_dual and has_raw) else "板块状态",
+        "raw_sector_state": "原始版状态", "action": "建议动作", "reason": "分析依据",
+        "opened_date": "首次建仓日", "note": "备注", "sector_name": "所属行业",
+    }
+    view = view.rename(columns={k: v for k, v in ren.items() if k in view.columns})
+    for col, fmt in [("现价", lambda x: f"¥{x:,.2f}" if pd.notna(x) else "暂无"),
+                     ("浮盈亏", lambda x: f"¥{x:,.2f}" if pd.notna(x) else "暂无"),
+                     ("收益率", lambda x: f"{x:+.2f}%" if pd.notna(x) else "暂无"),
+                     ("目标仓位", lambda x: f"{x:.1%}" if pd.notna(x) else "—"),
+                     ("止损价", lambda x: f"{x:.2f}" if pd.notna(x) else "—")]:
+        if col in view:
+            view[col] = view[col].map(fmt)
+    return view
+
+
 def _render_position_analysis(service: PortfolioHoldings, positions: pd.DataFrame, quotes: pd.DataFrame):
     st.subheader("持仓分析与决策优先级")
     render_src_badge("derived", base=["user", "eastmoney_realtime", "sector_state"])
@@ -620,29 +646,19 @@ def _render_position_analysis(service: PortfolioHoldings, positions: pd.DataFram
     c1.metric("尽快决策", f"{urgent} 只")
     c2.metric("优先复核", f"{review} 只")
     c3.metric("观察/持有", f"{observe} 只")
-    has_raw = "raw_sector_state" in analysis.columns
-    if dual_mode() and has_raw:
-        view = analysis[["priority", "security_code", "security_name", "sector_name", "sector_code",
-                        "sector_state", "raw_sector_state", "market_price", "profit_pct", "action", "reason"]].copy()
-        view = view.rename(columns={
-            "priority": "优先级", "security_code": "代码", "security_name": "名称", "sector_name": "所属行业",
-            "sector_code": "行业代码", "sector_state": "确认版状态", "raw_sector_state": "原始版状态",
-            "market_price": "现价", "profit_pct": "收益率", "action": "建议动作", "reason": "分析依据",
-        })
-    else:
-        view = analysis[["priority", "security_code", "security_name", "sector_name", "sector_code",
-                        "sector_state", "market_price", "profit_pct", "action", "reason"]].copy()
-        view = view.rename(columns={
-            "priority": "优先级", "security_code": "代码", "security_name": "名称", "sector_name": "所属行业",
-            "sector_code": "行业代码", "sector_state": "板块状态", "market_price": "现价", "profit_pct": "收益率",
-            "action": "建议动作", "reason": "分析依据",
-        })
-    view["现价"] = view["现价"].map(lambda x: f"¥{x:,.2f}" if pd.notna(x) else "暂无")
-    view["收益率"] = view["收益率"].map(lambda x: f"{x:+.2f}%" if pd.notna(x) else "暂无")
+    # 2026-12-06 用户要求「重复信息整合」：两表合一，明细并入决策表。
+    view = _build_merged_view(analysis, use_dual=dual_mode())
     st.dataframe(view, hide_index=True, width="stretch", column_config={
         "分析依据": st.column_config.TextColumn(width="large"),
         "建议动作": st.column_config.TextColumn(width="medium"),
+        "平均成本": st.column_config.NumberColumn(format="¥%.4f"),
+        "成本金额": st.column_config.NumberColumn(format="¥%.2f"),
+        "持仓数量": st.column_config.NumberColumn(format="%.4f"),
     })
+    st.caption(
+        "「所属行业」为东财口径（括号中为 881xxx 板块代码，用于状态机）；「申万行业」是独立只读展示，"
+        "无标记=申万官方分类（成分截至 2021-12-13），带「≈」=未收录标的由东财推算（非官方，低置信不显示），ETF 显示「—」。"
+    )
     return analysis
 
 
