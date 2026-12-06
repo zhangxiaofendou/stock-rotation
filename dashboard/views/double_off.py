@@ -51,6 +51,24 @@ def _stock_window(code, trigger_date, track_end):
         return [], []
 
 
+@st.cache_data(ttl=600, show_spinner=False)
+def _my_sector_codes(user_id=""):
+    """当前用户持仓涉及的行业代码集合（881xxx），用于把持仓行业排到最前。
+
+    读持仓表 sector_code（东财口径，与底背离事件的 sector 同源）。失败返回空集，
+    不影响页面正常展示。
+    """
+    try:
+        from dashboard.views.portfolio import get_holdings_service
+        svc = get_holdings_service(user_id)
+        pos = svc.positions()
+        if pos is None or pos.empty or "sector_code" not in pos.columns:
+            return set()
+        return {str(c).strip() for c in pos["sector_code"].dropna().astype(str) if c.strip()}
+    except Exception:  # noqa: BLE001
+        return set()
+
+
 @st.cache_data(ttl=1800, show_spinner=False)
 def _load():
     """持久卷 live（每日管线刷新）优先，退回仓库静态兜底。"""
@@ -123,14 +141,23 @@ def _mini_trend(code, trigger_date, track_end, prior_peak_date, prior_peak, dail
     st.plotly_chart(fig, width="stretch", key=key)
 
 
-def _render_episode(ep):
-    """单个事件卡片。"""
+def sort_episodes(episodes, mine_codes):
+    """事件排序：持仓行业最优先 → 跟踪中优先 → 触发日新→旧（稳定排序）。"""
+    show = sorted(episodes, key=lambda e: e.get("trigger_date") or "", reverse=True)
+    show.sort(key=lambda e: e.get("status") != "tracking")
+    show.sort(key=lambda e: str(e.get("sector")) not in mine_codes)
+    return show
+
+
+def _render_episode(ep, is_mine=False):
+    """单个事件卡片。is_mine=该行业在我持仓里，标题加 💼 标记。"""
     status = ep.get("status")
     badge = "🟢 跟踪中" if status == "tracking" else "⚪ 已结束"
+    mine = "💼 " if is_mine else ""
     close_info = ""
     if status == "closed":
         close_info = f" · 结束 {ep.get('close_date')}（{ep.get('close_state')}）"
-    label = (f"{badge} | {ep.get('sector_name')}（{ep.get('sector')}）"
+    label = (f"{mine}{badge} | {ep.get('sector_name')}（{ep.get('sector')}）"
              f" · 触发 {ep.get('trigger_date')} {ep.get('trigger_state')}"
              f" · {len(ep.get('stocks', []))} 只{close_info}")
     with st.expander(label, expanded=(status == "tracking")):
@@ -185,16 +212,20 @@ def render():
         sectors = sorted({e.get("sector_name") for e in episodes})
         pick = st.multiselect("板块筛选（空=全部）", sectors, default=[])
 
+    # 我持仓的行业（881xxx）——排到最前，并在标题加 💼 标记
+    user_id = st.session_state.get("username", "")
+    mine = _my_sector_codes(user_id)
+    if mine:
+        st.caption(f"💼 你的持仓涉及 {len(mine)} 个行业，相关事件已置顶。")
+
     show = [e for e in episodes if (not only_tracking or e.get("status") == "tracking")]
     if pick:
         show = [e for e in show if e.get("sector_name") in pick]
-    # 跟踪中在前、触发日新→旧（稳定排序：先按日期降序，再按状态分组）
-    show.sort(key=lambda e: e.get("trigger_date") or "", reverse=True)
-    show.sort(key=lambda e: e.get("status") != "tracking")
+    show = sort_episodes(show, mine)
 
     st.caption(f"显示 {len(show)} 个事件")
     if not show:
         st.info("当前筛选条件下没有事件。")
         return
     for ep in show:
-        _render_episode(ep)
+        _render_episode(ep, is_mine=str(ep.get("sector")) in mine)

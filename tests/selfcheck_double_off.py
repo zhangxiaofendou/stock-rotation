@@ -94,6 +94,23 @@ else:
         except Exception as e:  # noqa: BLE001
             check("6个月走势窗口函数可运行", False, f"{type(e).__name__}: {str(e)[:100]}")
 
+    # 8) 持仓行业置顶排序（2026-12-06 用户要求）
+    try:
+        from dashboard.views.double_off import sort_episodes
+        fake = [
+            {"sector": "881001", "status": "tracking", "trigger_date": "2026-12-01"},
+            {"sector": "881002", "status": "tracking", "trigger_date": "2026-12-03"},
+            {"sector": "881003", "status": "closed", "trigger_date": "2026-12-04"},
+            {"sector": "881004", "status": "tracking", "trigger_date": "2026-11-30"},
+        ]
+        sorted_e = sort_episodes(fake, mine_codes={"881002", "881003"})
+        secs = [e["sector"] for e in sorted_e]
+        check("持仓行业事件置顶(优先于跟踪中状态)", secs[:2] == ["881002", "881003"], str(secs))
+        # 非持仓组内按日期：881001(12-01) 在 881004(11-30) 前
+        check("非持仓组内触发日新→旧", secs[2:] == ["881001", "881004"], str(secs))
+    except Exception as e:  # noqa: BLE001
+        check("持仓行业排序可运行", False, f"{type(e).__name__}: {str(e)[:100]}")
+
 print(f"\n{len(PASS)} PASS / {len(FAIL)} FAIL")
 for n, dd in FAIL:
     print(f"  FAIL {n} {dd}")
