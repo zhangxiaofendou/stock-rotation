@@ -111,6 +111,22 @@ else:
     except Exception as e:  # noqa: BLE001
         check("持仓行业排序可运行", False, f"{type(e).__name__}: {str(e)[:100]}")
 
+    # 9) 个股级持仓标记（2026-12-06 用户要求：标出表格里我持仓的那只）
+    try:
+        from dashboard.views.double_off import build_stock_rows
+        fake_stocks = [
+            {"code": "600001", "name": "甲", "prior_gain": 1.2, "daily": [],
+             "prior_peak_date": "2026-01-01", "drawdown_at_trigger": 60},
+            {"code": "600002", "name": "乙", "prior_gain": 1.0, "daily": [],
+             "prior_peak_date": "2026-02-01", "drawdown_at_trigger": 55},
+        ]
+        r = build_stock_rows(fake_stocks, my_stocks={"600002"})
+        check("持仓个股排到表格最前", r[0]["个股"].endswith("600002）"), str([x["个股"] for x in r]))
+        check("持仓个股带💼标记", "💼" in r[0]["个股"] and r[0]["我的持仓"] == "💼 持有", str(r[0]))
+        check("非持仓个股无标记", "💼" not in r[1]["个股"] and r[1]["我的持仓"] == "", str(r[1]))
+    except Exception as e:  # noqa: BLE001
+        check("个股持仓标记可运行", False, f"{type(e).__name__}: {str(e)[:100]}")
+
 print(f"\n{len(PASS)} PASS / {len(FAIL)} FAIL")
 for n, dd in FAIL:
     print(f"  FAIL {n} {dd}")

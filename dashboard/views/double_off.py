@@ -52,6 +52,19 @@ def _stock_window(code, trigger_date, track_end):
 
 
 @st.cache_data(ttl=600, show_spinner=False)
+def _my_stock_codes(user_id=""):
+    """当前用户持仓的个股代码集合，用于在事件表格里标出「我持有的那只」。"""
+    try:
+        from dashboard.views.portfolio import get_holdings_service
+        pos = get_holdings_service(user_id).positions()
+        if pos is None or pos.empty or "security_code" not in pos.columns:
+            return set()
+        return {str(c).strip() for c in pos["security_code"].dropna().astype(str) if c.strip()}
+    except Exception:  # noqa: BLE001
+        return set()
+
+
+@st.cache_data(ttl=600, show_spinner=False)
 def _my_sector_codes(user_id=""):
     """当前用户持仓涉及的行业代码集合（881xxx），用于把持仓行业排到最前。
 
@@ -149,8 +162,27 @@ def sort_episodes(episodes, mine_codes):
     return show
 
 
-def _render_episode(ep, is_mine=False):
-    """单个事件卡片。is_mine=该行业在我持仓里，标题加 💼 标记。"""
+def build_stock_rows(stocks, my_stocks):
+    """事件内个股表格：持仓股💼标记并排到最前。纯函数便于自检。"""
+    ordered = sorted(stocks, key=lambda s: str(s.get("code")) not in my_stocks)
+    rows = []
+    for s in ordered:
+        held = str(s.get("code")) in my_stocks
+        cum = _cum_pct(s.get("daily"))
+        rows.append({
+            "个股": f"{'💼 ' if held else ''}{s.get('name')}（{s.get('code')}）",
+            "我的持仓": "💼 持有" if held else "",
+            "上周期涨幅": f"{s.get('prior_gain', 0) * 100:.0f}%",
+            "前高日": s.get("prior_peak_date"),
+            "触发日回撤": f"{s.get('drawdown_at_trigger', 0):.0f}%",
+            "触发至今": "—" if cum is None else f"{cum:+.1f}%",
+        })
+    return rows
+
+
+def _render_episode(ep, is_mine=False, my_stocks=None):
+    """单个事件卡片。is_mine=行业持仓；my_stocks=持仓个股代码集合，表格/图里标 💼。"""
+    my_stocks = my_stocks or set()
     status = ep.get("status")
     badge = "🟢 跟踪中" if status == "tracking" else "⚪ 已结束"
     mine = "💼 " if is_mine else ""
@@ -161,23 +193,17 @@ def _render_episode(ep, is_mine=False):
              f" · 触发 {ep.get('trigger_date')} {ep.get('trigger_state')}"
              f" · {len(ep.get('stocks', []))} 只{close_info}")
     with st.expander(label, expanded=(status == "tracking")):
-        # 事件摘要：各股累计表现
-        rows = []
-        for s in ep.get("stocks", []):
-            cum = _cum_pct(s.get("daily"))
-            rows.append({
-                "个股": f"{s.get('name')}（{s.get('code')}）",
-                "上周期涨幅": f"{s.get('prior_gain', 0) * 100:.0f}%",
-                "前高日": s.get("prior_peak_date"),
-                "触发日回撤": f"{s.get('drawdown_at_trigger', 0):.0f}%",
-                "触发至今": "—" if cum is None else f"{cum:+.1f}%",
-            })
+        # 事件摘要：各股累计表现。我持仓的个股💼标记并排到表格最前（2026-12-06 用户要求）
+        rows = build_stock_rows(ep.get("stocks", []), my_stocks)
         st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
-        # 逐股迷你走势
-        cols = st.columns(min(3, max(1, len(ep.get("stocks", [])))))
-        for i, s in enumerate(ep.get("stocks", [])):
+        # 逐股迷你走势（持仓股也排前，与表格一致）
+        draw_stocks = sorted(ep.get("stocks", []),
+                             key=lambda s: str(s.get("code")) not in my_stocks)
+        cols = st.columns(min(3, max(1, len(draw_stocks))))
+        for i, s in enumerate(draw_stocks):
             with cols[i % len(cols)]:
-                st.caption(f"**{s.get('name')}**（{s.get('code')}）"
+                held_mark = "💼 " if str(s.get("code")) in my_stocks else ""
+                st.caption(f"{held_mark}**{s.get('name')}**（{s.get('code')}）"
                            f" · 上周期 +{s.get('prior_gain', 0) * 100:.0f}%"
                            f" · 回撤 {s.get('drawdown_at_trigger', 0):.0f}%")
                 _mini_trend(s.get("code"), ep.get("trigger_date"), ep.get("track_end"),
@@ -215,8 +241,10 @@ def render():
     # 我持仓的行业（881xxx）——排到最前，并在标题加 💼 标记
     user_id = st.session_state.get("username", "")
     mine = _my_sector_codes(user_id)
+    my_stocks = _my_stock_codes(user_id)  # 持仓个股代码，用于表内精确标记
     if mine:
-        st.caption(f"💼 你的持仓涉及 {len(mine)} 个行业，相关事件已置顶。")
+        st.caption(f"💼 你的持仓涉及 {len(mine)} 个行业、{len(my_stocks)} 只个股，"
+                   f"相关事件与个股已置顶并标记。")
 
     show = [e for e in episodes if (not only_tracking or e.get("status") == "tracking")]
     if pick:
@@ -228,4 +256,4 @@ def render():
         st.info("当前筛选条件下没有事件。")
         return
     for ep in show:
-        _render_episode(ep, is_mine=str(ep.get("sector")) in mine)
+        _render_episode(ep, is_mine=str(ep.get("sector")) in mine, my_stocks=my_stocks)
