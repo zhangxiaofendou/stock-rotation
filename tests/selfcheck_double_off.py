@@ -127,6 +127,16 @@ else:
     except Exception as e:  # noqa: BLE001
         check("个股持仓标记可运行", False, f"{type(e).__name__}: {str(e)[:100]}")
 
+    # 10) 持仓股未进名单时也要说明（用户"软件开发没有我的持仓"）
+    try:
+        from dashboard.views.double_off import split_holdings_in_episode
+        epst = [{"code": "600001"}, {"code": "600002"}]
+        tr, untr = split_holdings_in_episode(epst, [("600001", "甲"), ("600003", "丙")])
+        check("持仓股区分进名单/未进名单", tr == ["600001 甲"] and untr == ["600003 丙"],
+              f"tr={tr} untr={untr}")
+    except Exception as e:  # noqa: BLE001
+        check("持仓股分组可运行", False, f"{type(e).__name__}: {str(e)[:100]}")
+
 print(f"\n{len(PASS)} PASS / {len(FAIL)} FAIL")
 for n, dd in FAIL:
     print(f"  FAIL {n} {dd}")

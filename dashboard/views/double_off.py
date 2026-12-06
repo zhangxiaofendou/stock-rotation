@@ -65,6 +65,29 @@ def _my_stock_codes(user_id=""):
 
 
 @st.cache_data(ttl=600, show_spinner=False)
+def _my_holdings_by_sector(user_id=""):
+    """{行业代码881xxx: [(个股代码, 名称), ...]}，在事件卡片里列出「我持有的该行业个股」。
+
+    即使持仓股未进入跟踪名单（没翻倍/回撤不够），也让用户看到自己持有什么。
+    """
+    try:
+        from dashboard.views.portfolio import get_holdings_service
+        pos = get_holdings_service(user_id).positions()
+        if pos is None or pos.empty or "security_code" not in pos.columns:
+            return {}
+        out = {}
+        for _, r in pos.iterrows():
+            sec = str(r.get("sector_code") or "").strip()
+            if not sec or sec == "nan":
+                continue
+            out.setdefault(sec, []).append(
+                (str(r["security_code"]).strip(), str(r.get("security_name") or "").strip()))
+        return out
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+@st.cache_data(ttl=600, show_spinner=False)
 def _my_sector_codes(user_id=""):
     """当前用户持仓涉及的行业代码集合（881xxx），用于把持仓行业排到最前。
 
@@ -180,9 +203,20 @@ def build_stock_rows(stocks, my_stocks):
     return rows
 
 
-def _render_episode(ep, is_mine=False, my_stocks=None):
-    """单个事件卡片。is_mine=行业持仓；my_stocks=持仓个股代码集合，表格/图里标 💼。"""
+def split_holdings_in_episode(ep_stocks, held_here):
+    """把「我持有的该行业个股」分为 (在跟踪名单中, 不在名单中) 两组文案。纯函数便于自检。"""
+    in_list = {str(s.get("code")) for s in ep_stocks}
+    tracked, untracked = [], []
+    for code, name in held_here:
+        label = f"{code} {name}".strip()
+        (tracked if code in in_list else untracked).append(label)
+    return tracked, untracked
+
+
+def _render_episode(ep, is_mine=False, my_stocks=None, my_holdings_map=None):
+    """单个事件卡片。is_mine=行业持仓；my_stocks=持仓个股；my_holdings_map={行业:[(代码,名)]}。"""
     my_stocks = my_stocks or set()
+    my_holdings_map = my_holdings_map or {}
     status = ep.get("status")
     badge = "🟢 跟踪中" if status == "tracking" else "⚪ 已结束"
     mine = "💼 " if is_mine else ""
@@ -193,6 +227,15 @@ def _render_episode(ep, is_mine=False, my_stocks=None):
              f" · 触发 {ep.get('trigger_date')} {ep.get('trigger_state')}"
              f" · {len(ep.get('stocks', []))} 只{close_info}")
     with st.expander(label, expanded=(status == "tracking")):
+        # 我持有的该行业个股：即使未进跟踪名单也明确列出，避免"标题有💼但表格没有"的困惑
+        held_here = my_holdings_map.get(str(ep.get("sector")), [])
+        if held_here:
+            tracked, untracked = split_holdings_in_episode(ep.get("stocks", []), held_here)
+            if tracked:
+                st.success("💼 你持有的 **" + "、".join(tracked) + "** 在本跟踪名单中（表格已标记置顶）")
+            if untracked:
+                st.info("💼 你持有的 **" + "、".join(untracked) +
+                        "** 不在此名单中（未满足「上周期涨幅≥80% 且触发日回撤≥50%」的筛选条件）")
         # 事件摘要：各股累计表现。我持仓的个股💼标记并排到表格最前（2026-12-06 用户要求）
         rows = build_stock_rows(ep.get("stocks", []), my_stocks)
         st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
@@ -255,5 +298,7 @@ def render():
     if not show:
         st.info("当前筛选条件下没有事件。")
         return
+    my_holdings_map = _my_holdings_by_sector(user_id)
     for ep in show:
-        _render_episode(ep, is_mine=str(ep.get("sector")) in mine, my_stocks=my_stocks)
+        _render_episode(ep, is_mine=str(ep.get("sector")) in mine, my_stocks=my_stocks,
+                        my_holdings_map=my_holdings_map)
