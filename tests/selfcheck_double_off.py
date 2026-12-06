@@ -81,6 +81,19 @@ else:
         bad_track = [e for e in tracking if (e.get("track_end") or "") > (m.get("data_end") or "")]
         check("跟踪中事件track_end不晚于数据末日", not bad_track, f"{len(bad_track)}个越界")
 
+    # 7) 6个月走势窗口：页面应能读出触发日前约180天的收盘（2026-12-06 用户要求）
+    sample = next((e for e in eps if e.get("stocks")), None)
+    if sample:
+        s0 = sample["stocks"][0]
+        try:
+            from dashboard.views.double_off import _stock_window
+            wd, wc = _stock_window(s0.get("code"), sample["trigger_date"], sample["track_end"])
+            has_pre = sum(1 for x in wd if x < sample["trigger_date"])
+            check("6个月走势窗口含足够触发前数据", len(wd) >= 30 and has_pre >= 20,
+                  f"总{len(wd)}点 触发前{has_pre}点")
+        except Exception as e:  # noqa: BLE001
+            check("6个月走势窗口函数可运行", False, f"{type(e).__name__}: {str(e)[:100]}")
+
 print(f"\n{len(PASS)} PASS / {len(FAIL)} FAIL")
 for n, dd in FAIL:
     print(f"  FAIL {n} {dd}")

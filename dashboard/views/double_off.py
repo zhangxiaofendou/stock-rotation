@@ -9,13 +9,41 @@
 """
 import json
 import os
+from datetime import datetime, timedelta
 
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
+from config.settings import PARQUET_DIR
+
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 TRACK_PATH = os.path.join(ROOT, "config", "double_off_tracking.json")
+STOCK_DIR = os.path.join(str(PARQUET_DIR), "stock_hist")
+WINDOW_DAYS = 180  # 展示触发日之前 6 个月（自然日）起的走势
+
+# 涨红跌绿（A股习惯）
+C_UP = "#b3261e"
+C_DOWN = "#1a7f3c"
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def _stock_window(code, trigger_date, track_end):
+    """读取个股「触发日前6个月 ~ 跟踪结束」的收盘序列。
+
+    返回 (dates, closes)；读不到则返回空。云端种子包含 date/close 两列，足够绘制。
+    """
+    path = os.path.join(STOCK_DIR, f"{code}.parquet")
+    if not os.path.exists(path):
+        return [], []
+    try:
+        df = pd.read_parquet(path, columns=["date", "close"]).dropna(subset=["close"])
+        df["date"] = pd.to_datetime(df["date"]).dt.strftime("%Y-%m-%d")
+        start = (datetime.strptime(trigger_date, "%Y-%m-%d") - timedelta(days=WINDOW_DAYS)).strftime("%Y-%m-%d")
+        df = df[(df["date"] >= start) & (df["date"] <= track_end)].sort_values("date")
+        return df["date"].tolist(), [float(v) for v in df["close"]]
+    except Exception:  # noqa: BLE001
+        return [], []
 
 
 @st.cache_data(ttl=1800, show_spinner=False)
@@ -38,23 +66,49 @@ def _cum_pct(daily):
     return (last / first - 1.0) * 100
 
 
-def _mini_trend(daily, title, key):
-    """迷你走势图：每日收盘。红涨绿跌（A股习惯）。"""
-    if not daily:
+def _mini_trend(code, trigger_date, track_end, prior_peak_date, prior_peak, daily, key):
+    """展示触发日前6个月起的走势。
+
+    - 灰线 = 触发前（回撤过程）；红/绿线 = 触发后（跟踪期）。
+    - 小三角标出上周期高点，竖线标出底背离触发日。
+    - 读不到个股文件时，退化为只画 daily（触发后那段）。
+    """
+    dates, closes = _stock_window(code, trigger_date, track_end)
+    if not dates:
+        dates = [d["date"] for d in daily]
+        closes = [d["close"] for d in daily]
+    if not dates:
         return
-    dates = [d["date"] for d in daily]
-    closes = [d["close"] for d in daily]
-    up = closes[-1] >= closes[0] if len(closes) >= 2 else True
-    color = "#b3261e" if up else "#1a7f3c"
-    fig = go.Figure(go.Scatter(
-        x=dates, y=closes, mode="lines",
-        line=dict(color=color, width=1.8),
-        hovertemplate="%{x}<br>收盘 %{y:.2f}<extra></extra>",
-    ))
-    fig.update_layout(height=110, margin=dict(l=8, r=8, t=8, b=8),
-                      showlegend=False, title=None,
-                      xaxis=dict(showticklabels=True, tickfont=dict(size=9), nticks=4),
-                      yaxis=dict(tickfont=dict(size=9), nticks=3))
+
+    fig = go.Figure()
+    # 触发前 vs 触发后分段着色
+    pre = [(d, c) for d, c in zip(dates, closes) if d < trigger_date]
+    post = [(d, c) for d, c in zip(dates, closes) if d >= trigger_date]
+    if pre:
+        fig.add_trace(go.Scatter(x=[x for x, _ in pre], y=[y for _, y in pre],
+                                 mode="lines", line=dict(color="#B4B2A9", width=1.5),
+                                 name="触发前", hovertemplate="%{x}<br>收盘 %{y:.2f}<extra></extra>"))
+    if post:
+        up = post[-1][1] >= post[0][1]
+        color = C_UP if up else C_DOWN
+        fig.add_trace(go.Scatter(x=[x for x, _ in post], y=[y for _, y in post],
+                                 mode="lines", line=dict(color=color, width=2.0),
+                                 name="跟踪期", hovertemplate="%{x}<br>收盘 %{y:.2f}<extra></extra>"))
+    # 上周期高点标记
+    if prior_peak_date and prior_peak and prior_peak_date in dates:
+        fig.add_trace(go.Scatter(x=[prior_peak_date], y=[float(prior_peak)],
+                                 mode="markers", marker=dict(symbol="triangle-down", size=8, color="#185FA5"),
+                                 name="上周期高点", hovertemplate="上周期高点 %{y:.2f}<extra></extra>"))
+    # 触发日竖线
+    if trigger_date in dates:
+        fig.add_vline(x=trigger_date, line_width=1, line_dash="dash", line_color="#E65100")
+        fig.add_annotation(x=trigger_date, y=max(closes), text="底背离", showarrow=False,
+                           yshift=8, font=dict(size=9, color="#E65100"))
+
+    fig.update_layout(height=150, margin=dict(l=8, r=8, t=16, b=8),
+                      showlegend=False,
+                      xaxis=dict(tickfont=dict(size=9), nticks=4),
+                      yaxis=dict(tickfont=dict(size=9), nticks=3, autorange=True))
     st.plotly_chart(fig, width="stretch", key=key)
 
 
@@ -88,8 +142,8 @@ def _render_episode(ep):
                 st.caption(f"**{s.get('name')}**（{s.get('code')}）"
                            f" · 上周期 +{s.get('prior_gain', 0) * 100:.0f}%"
                            f" · 回撤 {s.get('drawdown_at_trigger', 0):.0f}%")
-                _mini_trend(s.get("daily"),
-                            f"{s.get('name')}走势",
+                _mini_trend(s.get("code"), ep.get("trigger_date"), ep.get("track_end"),
+                            s.get("prior_peak_date"), s.get("prior_peak"), s.get("daily"),
                             key=f"dotrend_{ep.get('id')}_{s.get('code')}")
 
 
