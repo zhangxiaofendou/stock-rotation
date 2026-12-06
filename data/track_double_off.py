@@ -37,7 +37,13 @@ END_STATES = {"①领涨减速", "④强转弱"}       # 结束：顶部信号
 MIN_PRIOR_GAIN = 0.80                       # 上一周期至少涨 80%
 MIN_DRAWDOWN = 0.50                         # 触发日距前高回撤至少 50%
 MAX_EPISODE_DAYS = 250                      # 单事件最多跟踪 250 个交易日（防无限膨胀）
-OUT_PATH = os.path.join(ROOT, "config", "double_off_tracking.json")
+STATIC_PATH = os.path.join(ROOT, "config", "double_off_tracking.json")  # 随仓库发布的静态兜底
+# live 路径：每日管线写入持久卷（重启保留）；云端首次部署无 live 时用 STATIC_PATH 兜底
+try:
+    from config.settings import PERSIST_DIR as _PERSIST_DIR
+    LIVE_PATH = os.path.join(str(_PERSIST_DIR), "double_off_tracking.json")
+except Exception:  # noqa: BLE001
+    LIVE_PATH = os.path.join(ROOT, ".persist", "double_off_tracking.json")
 
 
 def all_up_cycles(dates, closes, threshold=DEFAULT_THRESHOLD):
@@ -228,16 +234,18 @@ def _sector_name(sec):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--summary", action="store_true")
+    ap.add_argument("--static", action="store_true", help="写仓库静态基线（默认写持久卷 live）")
     args = ap.parse_args()
     payload = build_tracking()
     m = payload["_meta"]
     print(f"事件数: {m['episodes']}（跟踪中 {m['tracking']}） 数据截至 {m['data_end']}")
     if not args.summary:
-        os.makedirs(os.path.dirname(OUT_PATH), exist_ok=True)
-        with open(OUT_PATH, "w", encoding="utf-8") as f:
+        out = STATIC_PATH if args.static else LIVE_PATH
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        with open(out, "w", encoding="utf-8") as f:
             json.dump(payload, f, ensure_ascii=False)
-        size = os.path.getsize(OUT_PATH) / 1024 / 1024
-        print(f"已写入 {OUT_PATH}（{size:.2f} MB）")
+        size = os.path.getsize(out) / 1024 / 1024
+        print(f"已写入 {out}（{size:.2f} MB）")
     else:
         for e in payload["episodes"][-5:]:
             print(f"  {e['sector_name']}({e['sector']}) {e['trigger_date']} "

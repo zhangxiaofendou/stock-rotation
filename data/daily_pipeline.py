@@ -763,10 +763,29 @@ def main():
         # 失败仅记日志：页面自会现场重算，只是慢一次。
         try:
             from model.state_machine import StateMachine
-            StateMachine().calc_all_sectors_state()
+            # 2026-12-03 修复：原先 StateMachine() 未注入 store，快照一旦被
+            # invalidate（本函数 finally 里就会删）就打印「未配置ParquetStore，
+            # 无法读取RS数据」且算不出任何板块状态，预热形同虚设，当晚首个打开
+            # 九宫格的用户要现场重算 90 板块。这里显式注入，保证预热真的生效。
+            StateMachine(ParquetStore(), SQLiteStore()).calc_all_sectors_state()
             _step("状态快照预热: ok")
         except Exception as e:  # noqa: BLE001
             _step(f"状态快照预热: 跳过({e})")
+
+        # 14. 底背离跟踪刷新（2026-12-06）：板块⑨底背离建档，每日跟踪其
+        # 「上周期≥80% 且回撤≥50%」个股至①领涨减速/④强转弱。写到持久卷，
+        # 页面 live 优先读取；失败仅记日志不影响主管线。
+        try:
+            from data.track_double_off import build_tracking
+            import json as _json
+            from config.settings import PERSIST_DIR as _PERSIST
+            _payload = build_tracking()
+            _out = _PERSIST / "double_off_tracking.json"
+            _out.write_text(_json.dumps(_payload, ensure_ascii=False), encoding="utf-8")
+            _step(f"底背离跟踪: ok({_payload['_meta']['episodes']}事件/"
+                  f"{_payload['_meta']['tracking']}跟踪中)")
+        except Exception as e:  # noqa: BLE001
+            _step(f"底背离跟踪: 跳过({e})")
     except Exception as e:
         run_status = "failed"
         run_error = str(e)

@@ -18,8 +18,13 @@ import streamlit as st
 from config.settings import PARQUET_DIR
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-TRACK_PATH = os.path.join(ROOT, "config", "double_off_tracking.json")
+STATIC_PATH = os.path.join(ROOT, "config", "double_off_tracking.json")  # 静态兜底
 STOCK_DIR = os.path.join(str(PARQUET_DIR), "stock_hist")
+try:
+    from config.settings import PERSIST_DIR as _PERSIST_DIR
+    LIVE_PATH = os.path.join(str(_PERSIST_DIR), "double_off_tracking.json")
+except Exception:  # noqa: BLE001
+    LIVE_PATH = os.path.join(ROOT, ".persist", "double_off_tracking.json")
 WINDOW_DAYS = 180  # 展示触发日之前 6 个月（自然日）起的走势
 
 # 涨红跌绿（A股习惯）
@@ -48,11 +53,17 @@ def _stock_window(code, trigger_date, track_end):
 
 @st.cache_data(ttl=1800, show_spinner=False)
 def _load():
-    try:
-        with open(TRACK_PATH, encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:  # noqa: BLE001
-        return {}
+    """持久卷 live（每日管线刷新）优先，退回仓库静态兜底。"""
+    for path in (LIVE_PATH, STATIC_PATH):
+        try:
+            if os.path.exists(path):
+                with open(path, encoding="utf-8") as f:
+                    d = json.load(f)
+                if d.get("episodes"):
+                    return d
+        except Exception:  # noqa: BLE001
+            continue
+    return {}
 
 
 def _cum_pct(daily):

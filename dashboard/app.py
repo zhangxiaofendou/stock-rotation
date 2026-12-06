@@ -172,10 +172,11 @@ def _background_pipeline_run():
     from dashboard.components.runtime_status import status_begin, status_end, status_step
     _pipe_t0 = time.time()   # 管线真实起始时刻，结束时记入登录耗时明细
     status_begin(
-        "正在更新全站数据（13 个步骤）",
+        "正在更新全站数据（14 个步骤）",
         steps=["板块行情", "基准指数", "RS/横截面指标", "价格趋势", "资金流",
                "板块组/镜像", "九宫格状态快照", "信号绩效账本", "新闻对账",
-               "个股日线补齐", "周期索引重建", "分布快照重算", "板块生态预热"],
+               "个股日线补齐", "周期索引重建", "分布快照重算", "板块生态预热",
+               "底背离跟踪"],
         source="pipeline",
     )
     try:
