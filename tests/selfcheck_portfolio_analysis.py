@@ -42,4 +42,14 @@ assert "板块一" in str(mv.iloc[0]["所属行业"]) and "S1" in str(mv.iloc[0]
 # 单版模式不出现原始版状态列
 mv2 = _build_merged_view(out, use_dual=False)
 assert "原始版状态" not in mv2.columns, "单版模式不应有原始版状态列"
+
+# 2026-12-06：待处理事项与逐笔操作记录默认折叠（用户觉得占地方/意义不大）
+from pathlib import Path  # noqa: E402
+_pf = Path("dashboard/views/portfolio.py").read_text(encoding="utf-8")
+assert 'st.expander("📋 待处理事项（复核用，默认收起）", expanded=False)' in _pf, \
+    "待处理事项应默认折叠"
+assert 'st.expander("📝 逐笔操作记录（账本维护入口，默认收起）", expanded=False)' in _pf, \
+    "逐笔操作记录应默认折叠（保留账本维护入口）"
+assert 'st.subheader("待处理事项")' not in _pf and 'st.subheader("逐笔操作记录")' not in _pf, \
+    "两个区块不应再以 subheader 常驻展开"
 print("=== 自检汇总  结果：10 通过 / 0 失败 ===")

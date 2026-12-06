@@ -988,40 +988,40 @@ def _render_transition_timeline(runs_map: dict):
 
 def _render_pending_items(service: PortfolioHoldings):
     """展示可追溯的持仓复核事项，避免把通用信号直接转成自动交易。"""
-    st.subheader("待处理事项")
-    render_src_badge("derived", base=["ths_kline", "em_flow"])
-    positions = service.positions()
-    if positions.empty:
-        st.info("录入持仓后，这里将结合九宫格状态、止损条件、行业集中度和市场风险生成待处理事项。")
-        return
+    with st.expander("📋 待处理事项（复核用，默认收起）", expanded=False):
+        render_src_badge("derived", base=["ths_kline", "em_flow"])
+        positions = service.positions()
+        if positions.empty:
+            st.info("录入持仓后，这里将结合九宫格状态、止损条件、行业集中度和市场风险生成待处理事项。")
+            return
 
-    try:
-        state_df = load_sector_states_for_portfolio()
-    except Exception:
-        state_df = None
+        try:
+            state_df = load_sector_states_for_portfolio()
+        except Exception:
+            state_df = None
 
-    items = PortfolioAdvisor(service).build_pending_items(state_df)
-    st.caption("事项仅用于复核：行业状态是通用研究信号；止损项需以最新个股行情核验。系统不会自动下单。")
-    if items.empty:
-        st.success("当前未发现需要按既有规则复核的事项。仍建议定期检查持仓逻辑和风险预算。")
-        return
+        items = PortfolioAdvisor(service).build_pending_items(state_df)
+        st.caption("事项仅用于复核：行业状态是通用研究信号；止损项需以最新个股行情核验。系统不会自动下单。")
+        if items.empty:
+            st.success("当前未发现需要按既有规则复核的事项。仍建议定期检查持仓逻辑和风险预算。")
+            return
 
-    high_count = int((items["优先级"] == "高").sum())
-    medium_count = int((items["优先级"] == "中").sum())
-    c1, c2, c3 = st.columns(3)
-    c1.metric("待复核事项", f"{len(items)} 项")
-    c2.metric("高优先级", f"{high_count} 项")
-    c3.metric("中优先级", f"{medium_count} 项")
+        high_count = int((items["优先级"] == "高").sum())
+        medium_count = int((items["优先级"] == "中").sum())
+        c1, c2, c3 = st.columns(3)
+        c1.metric("待复核事项", f"{len(items)} 项")
+        c2.metric("高优先级", f"{high_count} 项")
+        c3.metric("中优先级", f"{medium_count} 项")
 
-    st.dataframe(
-        items,
-        hide_index=True,
-        width="stretch",
-        column_config={
-            "依据": st.column_config.TextColumn("依据", width="large"),
-            "待处理事项": st.column_config.TextColumn("待处理事项", width="large"),
-        },
-    )
+        st.dataframe(
+            items,
+            hide_index=True,
+            width="stretch",
+            column_config={
+                "依据": st.column_config.TextColumn("依据", width="large"),
+                "待处理事项": st.column_config.TextColumn("待处理事项", width="large"),
+            },
+        )
 
 
 def _set_editing_tx(tid: int):
@@ -1030,49 +1030,49 @@ def _set_editing_tx(tid: int):
 
 
 def _render_transactions(service: PortfolioHoldings):
-    st.subheader("逐笔操作记录")
-    render_src_badge("derived", base=["user"])
-    st.caption("同一标的的多次操作会自动聚合；修改或删除流水后，当前持仓会重新计算。点「编辑」才展开该笔表单，减少页面组件数，删除/修改更顺滑。")
-    transactions = service.transactions()
-    if transactions.empty:
-        st.caption("暂无实际操作记录。")
-        return
-    editing_id = st.session_state.get("editing_tx_id")
-    for code, group in transactions.groupby("security_code", sort=False):
-        with st.expander(f"{code} · {group.iloc[0]['security_name']}（{len(group)} 笔）"):
-            for _, row in group.iterrows():
-                tid = int(row["id"])
-                st.write(f"{row['trade_date']}｜{'买入' if row['side']=='BUY' else '卖出' if row['side']=='SELL' else '调账'}｜数量 {row['quantity']:g}｜价格 ¥{row['price']:.4f}")
-                c1, c2 = st.columns(2)
-                with c1:
-                    st.button("编辑", key=f"edit_tx_{tid}", on_click=_set_editing_tx, args=(tid,))
-                with c2:
-                    if st.button("删除这笔记录", key=f"delete_tx_{tid}"):
-                        try:
-                            service.delete_transaction(tid)
-                            if st.session_state.get("editing_tx_id") == tid:
-                                st.session_state.pop("editing_tx_id", None)
-                            st.success("已删除并重新聚合")
-                            # 删除在 fragment 内执行，fragment 重跑即刷新本区与上方持仓表，不整页重跑
-                        except Exception as exc:
-                            st.error(f"删除失败：{exc}")
-                # 仅当前正在编辑的那一笔展开完整表单，其余只保留按钮（大幅减少组件数）
-                if editing_id == tid:
-                    with st.form(f"edit_tx_{tid}"):
-                        nd = st.date_input("日期", value=pd.to_datetime(row["trade_date"]).date())
-                        ns = st.selectbox("操作", ["BUY", "SELL", "ADJUST"], index=["BUY", "SELL", "ADJUST"].index(row["side"]), format_func={"BUY":"买入", "SELL":"卖出", "ADJUST":"调账"}.get)
-                        nq = st.number_input("数量", min_value=0.0001, value=float(row["quantity"]), format="%.4f")
-                        np = st.number_input("价格", min_value=0.0, value=float(row["price"]), format="%.4f")
-                        nf = st.number_input("费用", min_value=0.0, value=float(row["fee"]), format="%.2f")
-                        nn = st.text_area("备注", value=row["note"] or "")
-                        if st.form_submit_button("保存修改", type="primary"):
+    with st.expander("📝 逐笔操作记录（账本维护入口，默认收起）", expanded=False):
+        render_src_badge("derived", base=["user"])
+        st.caption("同一标的的多次操作会自动聚合；修改或删除流水后，当前持仓会重新计算。点「编辑」才展开该笔表单，减少页面组件数，删除/修改更顺滑。")
+        transactions = service.transactions()
+        if transactions.empty:
+            st.caption("暂无实际操作记录。")
+            return
+        editing_id = st.session_state.get("editing_tx_id")
+        for code, group in transactions.groupby("security_code", sort=False):
+            with st.expander(f"{code} · {group.iloc[0]['security_name']}（{len(group)} 笔）"):
+                for _, row in group.iterrows():
+                    tid = int(row["id"])
+                    st.write(f"{row['trade_date']}｜{'买入' if row['side']=='BUY' else '卖出' if row['side']=='SELL' else '调账'}｜数量 {row['quantity']:g}｜价格 ¥{row['price']:.4f}")
+                    c1, c2 = st.columns(2)
+                    with c1:
+                        st.button("编辑", key=f"edit_tx_{tid}", on_click=_set_editing_tx, args=(tid,))
+                    with c2:
+                        if st.button("删除这笔记录", key=f"delete_tx_{tid}"):
                             try:
-                                service.update_transaction(tid, trade_date=nd.isoformat(), side=ns, quantity=nq, price=np, fee=nf, note=nn or None)
-                                st.session_state.pop("editing_tx_id", None)
-                                st.success("已修改并重新聚合")
-                                # fragment 重跑即刷新
+                                service.delete_transaction(tid)
+                                if st.session_state.get("editing_tx_id") == tid:
+                                    st.session_state.pop("editing_tx_id", None)
+                                st.success("已删除并重新聚合")
+                                # 删除在 fragment 内执行，fragment 重跑即刷新本区与上方持仓表，不整页重跑
                             except Exception as exc:
-                                st.error(f"修改失败：{exc}")
+                                st.error(f"删除失败：{exc}")
+                    # 仅当前正在编辑的那一笔展开完整表单，其余只保留按钮（大幅减少组件数）
+                    if editing_id == tid:
+                        with st.form(f"edit_tx_{tid}"):
+                            nd = st.date_input("日期", value=pd.to_datetime(row["trade_date"]).date())
+                            ns = st.selectbox("操作", ["BUY", "SELL", "ADJUST"], index=["BUY", "SELL", "ADJUST"].index(row["side"]), format_func={"BUY":"买入", "SELL":"卖出", "ADJUST":"调账"}.get)
+                            nq = st.number_input("数量", min_value=0.0001, value=float(row["quantity"]), format="%.4f")
+                            np = st.number_input("价格", min_value=0.0, value=float(row["price"]), format="%.4f")
+                            nf = st.number_input("费用", min_value=0.0, value=float(row["fee"]), format="%.2f")
+                            nn = st.text_area("备注", value=row["note"] or "")
+                            if st.form_submit_button("保存修改", type="primary"):
+                                try:
+                                    service.update_transaction(tid, trade_date=nd.isoformat(), side=ns, quantity=nq, price=np, fee=nf, note=nn or None)
+                                    st.session_state.pop("editing_tx_id", None)
+                                    st.success("已修改并重新聚合")
+                                    # fragment 重跑即刷新
+                                except Exception as exc:
+                                    st.error(f"修改失败：{exc}")
 
 
 @st.fragment
