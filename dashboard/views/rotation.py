@@ -244,6 +244,16 @@ STOCK_CYCLE_TOP_N = 5
 TREND_WINDOW_DAYS = 60             # 小图窗口（近 60 个交易日收盘）
 
 
+def format_cycle_dates(d0: str, d1: str) -> str:
+    """翻倍股卡片的起止日期：起始日带完整年份；结束日同年省略、跨年则带年份。
+
+    2026-12-14 用户要求标年份——原来两侧都截成 MM-DD，跨年周期会误读。
+    """
+    a, b = str(d0)[:10], str(d1)[:10]
+    b_show = b[5:] if a[:4] == b[:4] else b
+    return f"{a} → {b_show}"
+
+
 @st.cache_data(ttl=1800)
 def _load_stock_close_series(code: str):
     """读个股日线（本地 parquet 缓存），返回 DataFrame(date, close) 或 None。"""
@@ -609,7 +619,7 @@ def _render_signal_trends(state_df: pd.DataFrame):
                                f"{' · ' + format(STOCK_CYCLE_RELAX_GAIN, '.0%') + '+ 放宽' if _relax else ''}")
                     d0 = str(cyc["start_date"])[:10]
                     d1 = str(cyc["end_date"])[:10]
-                    st.caption(f"{d0[5:]} → {d1[5:]}")
+                    st.caption(format_cycle_dates(d0, d1))
                     df = _load_stock_close_series(code)
                     if df is None or df.empty:
                         st.caption("暂无日线")

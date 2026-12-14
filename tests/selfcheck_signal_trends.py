@@ -775,6 +775,13 @@ def main():
     print("买入/持有行业走势 + 上一轮上涨周期翻倍个股 自检")
     print("=" * 70)
 
+    # 2026-12-14：翻倍股卡片日期标年份（同年省略结束日年份、跨年完整）
+    # 注意：此处不能 import rotation——main 后面会 reload 它并 patch mock，
+    # 提前 import 会固定模块级常量、破坏后续 fixture（曾致 13 项假 FAIL）。
+    _rot_src = open("dashboard/views/rotation.py", encoding="utf-8").read()
+    check("周期日期有标年份的格式化函数", "def format_cycle_dates" in _rot_src, "")
+    check("周期起始日带完整年份", 'st.caption(format_cycle_dates(d0, d1))' in _rot_src, "")
+
     tmp = os.path.join(tempfile.gettempdir(), "sr_signal_trends_test")
     shutil.rmtree(tmp, ignore_errors=True)
     os.makedirs(tmp, exist_ok=True)
