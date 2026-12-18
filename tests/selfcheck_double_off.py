@@ -138,6 +138,18 @@ else:
     except Exception as e:  # noqa: BLE001
         check("持仓股分组可运行", False, f"{type(e).__name__}: {str(e)[:100]}")
 
+    # 11) 红线以 JSON daily 为准，parquet 落后也画到最新（2026-12-18 用户反馈）
+    try:
+        from dashboard.views.double_off import split_trend_points
+        pq_dates = ["2026-06-01", "2026-11-25", "2026-11-26", "2026-11-27"]  # parquet 只到触发后2天
+        pq_closes = [10.0, 8.0, 7.5, 7.6]
+        jd = [{"date": "2026-11-26", "close": 7.5}, {"date": "2026-12-18", "close": 8.2}]
+        pre, post = split_trend_points(pq_dates, pq_closes, jd)
+        check("跟踪红线取JSON daily到最新收盘日", post[-1] == ("2026-12-18", 8.2), str(post))
+        check("灰线仍取parquet触发前数据", len(pre) >= 2 and all(d < "2026-11-26" for d, _ in pre), str(pre))
+    except Exception as e:  # noqa: BLE001
+        check("红线取daily可运行", False, f"{type(e).__name__}: {str(e)[:100]}")
+
 print(f"\n{len(PASS)} PASS / {len(FAIL)} FAIL")
 for n, dd in FAIL:
     print(f"  FAIL {n} {dd}")

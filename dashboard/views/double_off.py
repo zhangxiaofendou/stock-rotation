@@ -131,6 +131,17 @@ def _cum_pct(daily):
     return (last / first - 1.0) * 100
 
 
+def split_trend_points(dates, closes, daily):
+    """把走势拆成 (触发前灰线, 触发后红线)。红线以 JSON daily 为准（权威、到最新收盘日），
+    parquet 落后时也不会让红线提前结束。纯函数便于自检。"""
+    post = [(str(d["date"])[:10], float(d["close"])) for d in daily
+            if d.get("date") and d.get("close") is not None]
+    if not post:
+        post = [(d, c) for d, c in zip(dates, closes)]
+    pre = [(d, c) for d, c in zip(dates, closes) if d < (post[0][0] if post else "")]
+    return pre, post
+
+
 def _mini_trend(code, trigger_date, track_end, prior_peak_date, prior_peak, daily, key):
     """展示触发日前6个月起的走势。
 
@@ -145,10 +156,10 @@ def _mini_trend(code, trigger_date, track_end, prior_peak_date, prior_peak, dail
     if not dates:
         return
 
+    # 2026-12-18 修复：红线以 JSON daily 为准（与表格同源、到最新收盘日），
+    # parquet 落后也不会让跟踪段提前结束。触发前灰线仍用 parquet。
+    pre, post = split_trend_points(dates, closes, daily)
     fig = go.Figure()
-    # 触发前 vs 触发后分段着色
-    pre = [(d, c) for d, c in zip(dates, closes) if d < trigger_date]
-    post = [(d, c) for d, c in zip(dates, closes) if d >= trigger_date]
     if pre:
         fig.add_trace(go.Scatter(x=[x for x, _ in pre], y=[y for _, y in pre],
                                  mode="lines", line=dict(color="#B4B2A9", width=1.5),
