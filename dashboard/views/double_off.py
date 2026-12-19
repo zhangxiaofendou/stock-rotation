@@ -120,6 +120,36 @@ def _load():
     return {}
 
 
+def enrich_daily_from_parquet(code, trigger_date, daily):
+    """页面渲染兜底：JSON daily 落后/只有1点时，从个股 parquet 重算到最新收盘日。
+
+    2026-12-19 根因：云端 live JSON 的 track_end 停在触发日，daily 只1点 →
+    表格「触发至今」全「—」、图只有一根竖线。这里不依赖后台 JSON 是否刷新，
+    直接从 parquet 现场补全，页面永远显示到最新。
+    """
+    out = [dict(d) for d in (daily or []) if d.get("date") and d.get("close") is not None]
+    json_last = max((str(d["date"])[:10] for d in out), default="")
+    path = os.path.join(STOCK_DIR, f"{code}.parquet")
+    if not os.path.exists(path):
+        return out
+    try:
+        df = pd.read_parquet(path, columns=["date", "close"]).dropna(subset=["close"])
+        df["date"] = pd.to_datetime(df["date"]).dt.strftime("%Y-%m-%d")
+        df = df[(df["date"] >= trigger_date)].sort_values("date")
+        pq_last = df["date"].iloc[-1] if not df.empty else ""
+        if json_last and json_last >= pq_last:  # JSON 已覆盖到最新，不重复劳动
+            return out
+        closes = [float(v) for v in df["close"]]
+        rebuilt = []
+        for i, (_, r) in enumerate(df.iterrows()):
+            close = float(r["close"])
+            pct = None if i == 0 or not closes[i - 1] else (close / closes[i - 1] - 1) * 100
+            rebuilt.append({"date": str(r["date"])[:10], "close": close, "pct": pct})
+        return rebuilt
+    except Exception:  # noqa: BLE001
+        return out
+
+
 def _cum_pct(daily):
     """触发日至今累计涨跌幅（相对触发日收盘）。"""
     if not daily or len(daily) < 2:
@@ -227,6 +257,14 @@ def _render_episode(ep, is_mine=False, my_stocks=None, my_holdings_map=None):
     """单个事件卡片。is_mine=行业持仓；my_stocks=持仓个股；my_holdings_map={行业:[(代码,名)]}。"""
     my_stocks = my_stocks or set()
     my_holdings_map = my_holdings_map or {}
+    # 2026-12-19：页面级兜底——每只股票的 daily 从 parquet 补全到最新，
+    # 避免云端 JSON 未刷新时「触发至今」全「—」、图只有一根竖线。
+    stocks = []
+    for s in ep.get("stocks", []):
+        s2 = dict(s)
+        s2["daily"] = enrich_daily_from_parquet(s.get("code"), ep.get("trigger_date"), s.get("daily"))
+        stocks.append(s2)
+    ep = {**ep, "stocks": stocks}
     status = ep.get("status")
     badge = "🟢 跟踪中" if status == "tracking" else "⚪ 已结束"
     mine = "💼 " if is_mine else ""

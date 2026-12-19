@@ -10,6 +10,7 @@
 """
 import sys
 import os
+import pandas as pd
 import json
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -161,6 +162,27 @@ else:
         check("灰线仍取parquet触发前数据", len(pre) >= 2 and all(d < "2026-11-26" for d, _ in pre), str(pre))
     except Exception as e:  # noqa: BLE001
         check("红线取daily可运行", False, f"{type(e).__name__}: {str(e)[:100]}")
+
+    # 12) 页面级兜底：JSON daily 只1点时从 parquet 补全到最新（2026-12-19 截图 bug）
+    try:
+        import tempfile, shutil
+        from unittest.mock import patch
+        import dashboard.views.double_off as dob
+        td = tempfile.mkdtemp(prefix="doubleread_")
+        try:
+            pdf = pd.DataFrame({"date": ["2026-12-12", "2026-12-14", "2026-12-15", "2026-12-18"],
+                                "close": [10.0, 9.0, 9.5, 9.8]})
+            pdf.to_parquet(os.path.join(td, "000892.parquet"), index=False)
+            jd = [{"date": "2026-12-14", "close": 9.0, "pct": None}]  # 只有1点
+            with patch.object(dob, "STOCK_DIR", td):
+                fixed = dob.enrich_daily_from_parquet("000892", "2026-12-14", jd)
+            check("JSON只1点时从parquet补全到最新", len(fixed) == 3 and fixed[-1]["date"] == "2026-12-18",
+                  str([d["date"] for d in fixed]))
+            check("补全后触发至今可算出", dob._cum_pct(fixed) is not None, str(dob._cum_pct(fixed)))
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+    except Exception as e:  # noqa: BLE001
+        check("页面兜底补全可运行", False, f"{type(e).__name__}: {str(e)[:100]}")
 
 print(f"\n{len(PASS)} PASS / {len(FAIL)} FAIL")
 for n, dd in FAIL:

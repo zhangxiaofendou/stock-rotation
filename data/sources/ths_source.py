@@ -3,6 +3,7 @@
 =====================================
 基于同花顺公开行情接口，无需 token：
   - 行业板块 K 线（主）：d.10jqka.com.cn/v6/line/bk_881xxx/01/last800.js
+    （502 时自动回退 last300.js / all.js，见 _ths_kline 注释）
   - 行业板块清单 + 实时涨跌：q.10jqka.com.cn/thshy/index/field/199112/order/desc/page/{p}/ajax/1/
   - 个股 K 线：d.10jqka.com.cn/v6/line/hs_600519/01/last800.js
 
@@ -167,8 +168,22 @@ class THSDataSource(BaseDataSource):
         响应为 JSONP：quotebridge_v6_line_xxx({"num":..., "data":"日期,开,高,低,收,量,额,空,空,空,状态;..."})
         字段顺序（逗号）：日期(YYYYMMDD), 开盘, 最高, 最低, 收盘, 成交量, 成交额, 空, 空, 空, 状态位
         """
-        url = f"{_THS_KLINE_HOST}/v6/line/{prefix}_{code}/01/last{count}.js"
-        raw = self._http_get(url)
+        # 2026-12-03 实测：THS 对大条数路由 last500.js 及以上（含 last800.js）批量
+        # 返回 502 Bad Gateway（单次串行请求也 502，非并发限流），而 last300.js /
+        # all.js 仍正常。若不回退，行业 K 线会整批落到 AkShare —— 其申万指数接口
+        # 上游结构已变更（返回列不含「代码/日期/收盘…」），同样失败，导致约一半板块
+        # 长期停在旧交易日。故这里按 last{count} → last300 → all 依次回退。
+        urls = [f"{_THS_KLINE_HOST}/v6/line/{prefix}_{code}/01/last{count}.js"]
+        if prefix == "bk":
+            urls += [
+                f"{_THS_KLINE_HOST}/v6/line/{prefix}_{code}/01/last300.js",
+                f"{_THS_KLINE_HOST}/v6/line/{prefix}_{code}/01/all.js",
+            ]
+        raw = None
+        for u in urls:
+            raw = self._http_get(u)
+            if raw:
+                break
         if not raw:
             return None
         try:
