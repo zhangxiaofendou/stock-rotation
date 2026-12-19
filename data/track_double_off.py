@@ -126,6 +126,11 @@ def build_tracking():
         stock_close[code] = s
         stock_cycles[code] = all_up_cycles(list(s.index), list(s.values))
 
+    # 2026-12-19 修复：跟踪中事件的 track_end 用「个股数据最新日」而非板块状态序列末日。
+    # 板块状态序列(index_hist)可能落后于个股数据，导致刚触发的事件 daily 只有 1 个点、
+    # 表格「触发至今」显示「—」、图只有一根竖线（用户截图的 bug）。
+    stock_last_date = max((s.index.max() for s in stock_close.values() if len(s)), default="")
+
     episodes = []
     for sec in sectors:
         ss = load_state_series(sm, sec)
@@ -149,7 +154,7 @@ def build_tracking():
                 if states[j] in END_STATES:
                     end_idx, end_state = j, states[j]
                     break
-            track_end = dates[end_idx] if end_idx is not None else dates[-1]
+            track_end = dates[end_idx] if end_idx is not None else stock_last_date
             status = "closed" if end_idx is not None else "tracking"
 
             # 选股：触发日之前已有 ≥80% 周期，且当日回撤 ≥50%
@@ -205,7 +210,7 @@ def build_tracking():
     payload = {
         "_meta": {
             "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "data_end": max((s.index.max() for s in stock_close.values() if len(s)), default=""),
+            "data_end": stock_last_date,
             "params": {
                 "trigger_states": sorted(TRIGGER_STATES),
                 "end_states": sorted(END_STATES),

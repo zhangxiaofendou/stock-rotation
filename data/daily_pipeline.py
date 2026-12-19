@@ -523,6 +523,26 @@ def _backfill_missing_sector_klines():
         logger.warning("行业 K 线补齐流程异常（非致命）: %s", e)
 
 
+def _refresh_double_off_tracking():
+    """刷新底背离跟踪 JSON 到持久卷（2026-12-19）。
+
+    必须在「幂等跳过」和「全量更新」两条路径都调用——否则数据已最新时管线幂等跳过，
+    跟踪 JSON 永远不刷新，刚触发的事件 daily 只有 1 个点（用户看到的 bug）。
+    失败仅记日志，不影响主管线。
+    """
+    try:
+        import json as _json
+        from config.settings import PERSIST_DIR as _PERSIST
+        from data.track_double_off import build_tracking
+        payload = build_tracking()
+        out = _PERSIST / "double_off_tracking.json"
+        out.write_text(_json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        _step(f"底背离跟踪: ok({payload['_meta']['episodes']}事件/"
+              f"{payload['_meta']['tracking']}跟踪中)")
+    except Exception as e:  # noqa: BLE001
+        _step(f"底背离跟踪: 跳过({e})")
+
+
 def main():
     run_id = datetime.now().isoformat(timespec="seconds")
     started_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -610,6 +630,9 @@ def main():
                     logger.info("判断类与个股数据均最新，完全幂等跳过")
             except Exception as e:  # noqa: BLE001
                 logger.warning(f"幂等分支个股补齐失败（不影响判断类）: {e}")
+            # 2026-12-19：即使判断类幂等跳过，跟踪 JSON 也要刷新
+            # （否则刚触发事件的 daily 永远停在触发日）
+            _refresh_double_off_tracking()
         else:
             # 非交易日但数据滞后：仍补跑到最新交易日收盘（如周六补周五数据），
             # 确保「当日更新失败 → 下一次有网时必补到最新交易日收盘」。
@@ -772,20 +795,8 @@ def main():
         except Exception as e:  # noqa: BLE001
             _step(f"状态快照预热: 跳过({e})")
 
-        # 14. 底背离跟踪刷新（2026-12-06）：板块⑨底背离建档，每日跟踪其
-        # 「上周期≥80% 且回撤≥50%」个股至①领涨减速/④强转弱。写到持久卷，
-        # 页面 live 优先读取；失败仅记日志不影响主管线。
-        try:
-            from data.track_double_off import build_tracking
-            import json as _json
-            from config.settings import PERSIST_DIR as _PERSIST
-            _payload = build_tracking()
-            _out = _PERSIST / "double_off_tracking.json"
-            _out.write_text(_json.dumps(_payload, ensure_ascii=False), encoding="utf-8")
-            _step(f"底背离跟踪: ok({_payload['_meta']['episodes']}事件/"
-                  f"{_payload['_meta']['tracking']}跟踪中)")
-        except Exception as e:  # noqa: BLE001
-            _step(f"底背离跟踪: 跳过({e})")
+        # 14. 底背离跟踪刷新（2026-12-06 加，2026-12-19 抽成函数以便幂等分支也调用）
+        _refresh_double_off_tracking()
     except Exception as e:
         run_status = "failed"
         run_error = str(e)

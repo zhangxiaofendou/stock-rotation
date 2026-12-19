@@ -15,7 +15,15 @@ import json
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-TRACK = os.path.join(ROOT, "config", "double_off_tracking.json")
+STATIC_TRACK = os.path.join(ROOT, "config", "double_off_tracking.json")
+# 与页面一致：优先读持久卷 live（每日管线刷新），静态基线仅作兜底
+try:
+    from config.settings import PERSIST_DIR as _PD
+    TRACK = os.path.join(str(_PD), "double_off_tracking.json")
+except Exception:  # noqa: BLE001
+    TRACK = STATIC_TRACK
+if not os.path.exists(TRACK):
+    TRACK = STATIC_TRACK
 PASS, FAIL = [], []
 
 
@@ -80,6 +88,10 @@ else:
     if tracking:
         bad_track = [e for e in tracking if (e.get("track_end") or "") > (m.get("data_end") or "")]
         check("跟踪中事件track_end不晚于数据末日", not bad_track, f"{len(bad_track)}个越界")
+        # 2026-12-19：跟踪中事件必须用到个股数据末日，否则刚触发的事件 daily 只有1个点
+        stale = [e for e in tracking if (e.get("track_end") or "") < (m.get("data_end") or "")]
+        check("跟踪中事件track_end=个股数据末日", not stale,
+              f"{len(stale)}个落后(如 {stale[0]['id'] if stale else ''})")
 
     # 7) 6个月走势窗口：页面应能读出触发日前约180天的收盘（2026-12-06 用户要求）
     sample = next((e for e in eps if e.get("stocks")), None)

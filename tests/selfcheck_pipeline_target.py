@@ -72,6 +72,13 @@ _start = _pipe_src.find("if data_is_current(target)")
 _island = _pipe_src[_start:_pipe_src.find("        else:", _start)]
 check("判断类幂等跳过时仍补描述类个股（翻倍股）",
       "fill_full_market()" in _island and "stock_hist_is_stale" in _island)
+# 2026-12-19：幂等跳过时也必须刷新底背离跟踪 JSON，
+# 否则刚触发事件 daily 只有 1 个点、表格「触发至今」全是「—」（用户截图 bug）。
+_start2 = _pipe_src.find("if data_is_current(target)")
+_end2 = _pipe_src.find("        else:\n            # 非交易日", _start2)
+_island2 = _pipe_src[_start2:_end2] if _end2 > _start2 else _island
+check("幂等跳过时仍刷新底背离跟踪",
+      "_refresh_double_off_tracking()" in _island2)
 
 passed = sum(ok for _, ok in checks)
 for name, ok in checks:
