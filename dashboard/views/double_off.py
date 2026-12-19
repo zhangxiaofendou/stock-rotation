@@ -120,14 +120,21 @@ def _load():
     return {}
 
 
-def enrich_daily_from_parquet(code, trigger_date, daily):
+@st.cache_data(ttl=600, show_spinner=False)
+def enrich_daily_from_parquet(code, trigger_date, daily_json):
     """页面渲染兜底：JSON daily 落后/只有1点时，从个股 parquet 重算到最新收盘日。
+
+    缓存 10 分钟：同一只股票只算一次（实测 303 只全量补全 4.2 秒，不缓存会每次交互重跑）。
 
     2026-12-19 根因：云端 live JSON 的 track_end 停在触发日，daily 只1点 →
     表格「触发至今」全「—」、图只有一根竖线。这里不依赖后台 JSON 是否刷新，
     直接从 parquet 现场补全，页面永远显示到最新。
     """
-    out = [dict(d) for d in (daily or []) if d.get("date") and d.get("close") is not None]
+    try:
+        daily = json.loads(daily_json) if daily_json else []
+    except Exception:  # noqa: BLE001
+        daily = []
+    out = [dict(d) for d in daily if d.get("date") and d.get("close") is not None]
     json_last = max((str(d["date"])[:10] for d in out), default="")
     path = os.path.join(STOCK_DIR, f"{code}.parquet")
     if not os.path.exists(path):
@@ -262,7 +269,8 @@ def _render_episode(ep, is_mine=False, my_stocks=None, my_holdings_map=None):
     stocks = []
     for s in ep.get("stocks", []):
         s2 = dict(s)
-        s2["daily"] = enrich_daily_from_parquet(s.get("code"), ep.get("trigger_date"), s.get("daily"))
+        s2["daily"] = enrich_daily_from_parquet(
+            s.get("code"), ep.get("trigger_date"), json.dumps(s.get("daily") or []))
         stocks.append(s2)
     ep = {**ep, "stocks": stocks}
     status = ep.get("status")
@@ -294,9 +302,12 @@ def _render_episode(ep, is_mine=False, my_stocks=None, my_holdings_map=None):
         for i, s in enumerate(draw_stocks):
             with cols[i % len(cols)]:
                 held_mark = "💼 " if str(s.get("code")) in my_stocks else ""
+                _daily = s.get("daily") or []
+                _last = str(_daily[-1].get("date"))[:10] if _daily else "—"
                 st.caption(f"{held_mark}**{s.get('name')}**（{s.get('code')}）"
                            f" · 上周期 +{s.get('prior_gain', 0) * 100:.0f}%"
-                           f" · 回撤 {s.get('drawdown_at_trigger', 0):.0f}%")
+                           f" · 回撤 {s.get('drawdown_at_trigger', 0):.0f}%"
+                           f" · 数据至 {_last}")
                 _mini_trend(s.get("code"), ep.get("trigger_date"), ep.get("track_end"),
                             s.get("prior_peak_date"), s.get("prior_peak"), s.get("daily"),
                             key=f"dotrend_{ep.get('id')}_{s.get('code')}")

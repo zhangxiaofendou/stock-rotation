@@ -175,7 +175,7 @@ else:
             pdf.to_parquet(os.path.join(td, "000892.parquet"), index=False)
             jd = [{"date": "2026-12-14", "close": 9.0, "pct": None}]  # 只有1点
             with patch.object(dob, "STOCK_DIR", td):
-                fixed = dob.enrich_daily_from_parquet("000892", "2026-12-14", jd)
+                fixed = dob.enrich_daily_from_parquet("000892", "2026-12-14", json.dumps(jd))
             check("JSON只1点时从parquet补全到最新", len(fixed) == 3 and fixed[-1]["date"] == "2026-12-18",
                   str([d["date"] for d in fixed]))
             check("补全后触发至今可算出", dob._cum_pct(fixed) is not None, str(dob._cum_pct(fixed)))
