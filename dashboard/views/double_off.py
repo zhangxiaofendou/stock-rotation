@@ -107,17 +107,34 @@ def _my_sector_codes(user_id=""):
 
 @st.cache_data(ttl=1800, show_spinner=False)
 def _load():
-    """持久卷 live（每日管线刷新）优先，退回仓库静态兜底。"""
+    """在 live（持久卷）与 static（仓库）之间选**更新**的那份。
+
+    2026-12-21 根因修复：云端持久卷残留旧 schema（v1，无 nine_dates），
+    原逻辑「live 优先」会一直读旧数据，导致新字段/新标记永远不生效。
+    改为按 (schema_version, generated_at) 选最新的：
+      - 旧 live + 新 static → 用 static（新代码随仓库发布）
+      - 新 live（每日管线已用新代码重建）→ 用 live（数据更新）
+    """
+    best, best_key = None, (-1, "")
     for path in (LIVE_PATH, STATIC_PATH):
         try:
-            if os.path.exists(path):
-                with open(path, encoding="utf-8") as f:
-                    d = json.load(f)
-                if d.get("episodes"):
-                    return d
+            if not os.path.exists(path):
+                continue
+            with open(path, encoding="utf-8") as f:
+                d = json.load(f)
+            if not d.get("episodes"):
+                continue
+            meta = d.get("_meta") or {}
+            try:
+                schema = int(meta.get("schema_version") or 1)
+            except (TypeError, ValueError):
+                schema = 1
+            key = (schema, str(meta.get("generated_at") or ""))
+            if key > best_key:
+                best_key, best = key, d
         except Exception:  # noqa: BLE001
             continue
-    return {}
+    return best or {}
 
 
 @st.cache_data(ttl=600, show_spinner=False)
@@ -465,7 +482,25 @@ def _render_episode(ep, is_mine=False, my_stocks=None, my_holdings_map=None):
 def seed_diagnosis():
     """诊断角标：个股数据末日 / 种子包版本 / 已应用版本（2026-12-20 加，
     用于一眼确认云端究竟读到哪版数据，避免反复猜缓存/部署）。"""
-    out = {"stock_end": "—", "seed_gen": "—", "applied_gen": "—", "n_files": 0}
+    out = {"stock_end": "—", "seed_gen": "—", "applied_gen": "—", "n_files": 0,
+           "track_schema": "—", "track_src": "—", "track_last9": 0}
+    try:
+        # 2026-12-21：跟踪JSON版本/来源诊断（确认云端是否读到含nine_dates的新版）
+        _meta = (_load() or {}).get("_meta") or {}
+        out["track_schema"] = str(_meta.get("schema_version") or 1)
+        # 判断来源：live 与 static 谁被选中
+        try:
+            _lm = json.load(open(LIVE_PATH, encoding="utf-8")).get("_meta") or {} if os.path.exists(LIVE_PATH) else {}
+            _sm = json.load(open(STATIC_PATH, encoding="utf-8")).get("_meta") or {} if os.path.exists(STATIC_PATH) else {}
+            _lk = (int(_lm.get("schema_version") or 1), str(_lm.get("generated_at") or ""))
+            _sk = (int(_sm.get("schema_version") or 1), str(_sm.get("generated_at") or ""))
+            out["track_src"] = "live" if _lk >= _sk else "static"
+        except Exception:  # noqa: BLE001
+            pass
+        _eps = (_load() or {}).get("episodes") or []
+        out["track_last9"] = sum(1 for e in _eps if e.get("last_nine_date"))
+    except Exception:  # noqa: BLE001
+        pass
     try:
         import glob as _glob
         from data.seed_stock_data import _seed_manifest, _read_applied_manifest, _iter_seed_parts
@@ -496,6 +531,9 @@ def render():
     st.caption(f"🔧 数据诊断：个股数据至 **{_dg['stock_end']}** · "
                f"种子包版本 {_dg['seed_gen']} · 已应用 {_dg['applied_gen']} · "
                f"个股文件 {_dg['n_files']} 只（若「数据至」落后，说明云端个股日线未更新到最新）")
+    st.caption(f"🔧 跟踪数据：schema v{_dg['track_schema']} · 来源 {_dg['track_src']} · "
+               f"含最近⑨日期 {_dg['track_last9']} 个（若 schema<2 或来源=live 且含⑨=0，"
+               f"说明持久卷残留旧数据，请清 `double_off_tracking.json` 后重启）")
     st.caption(
         "板块出现⑨底背离后建档，跟踪其「上一周期涨幅≥80% 且 触发日回撤≥50%」的个股每日走势，"
         "直到板块出现顶部信号（①领涨减速 / ④强转弱）才结束。"

@@ -268,6 +268,44 @@ else:
     except Exception as e:  # noqa: BLE001
         check("⑨触发日自检可运行", False, f"{type(e).__name__}: {str(e)[:100]}")
 
+    # 2026-12-21：_load 选更新版本（旧live不得覆盖新static，云端持久卷残留坑）
+    try:
+        import tempfile as _tf
+        td = _tf.mkdtemp()
+        old = os.path.join(td, "old.json")
+        new = os.path.join(td, "new.json")
+        json.dump({"_meta": {"schema_version": 1, "generated_at": "2026-12-21 05:00"},
+                   "episodes": [{"sector": "881125", "last_nine_date": "OLD"}]},
+                  open(old, "w", encoding="utf-8"))
+        json.dump({"_meta": {"schema_version": 2, "generated_at": "2026-12-21 00:17"},
+                   "episodes": [{"sector": "881125", "last_nine_date": "NEW"}]},
+                  open(new, "w", encoding="utf-8"))
+        orig_live, orig_static = dob.LIVE_PATH, dob.STATIC_PATH
+        try:
+            dob.LIVE_PATH, dob.STATIC_PATH = old, new
+            dob._load.clear()  # _load 带 @st.cache_data，须清缓存否则第二次测试拿旧结果
+            d = dob._load()
+            check("旧schema的live不覆盖新static", d["episodes"][0]["last_nine_date"] == "NEW",
+                  str(d["_meta"]))
+        finally:
+            dob.LIVE_PATH, dob.STATIC_PATH = orig_live, orig_static
+        # 反向：新live（同schema更新）应胜出
+        newer = os.path.join(td, "newer.json")
+        json.dump({"_meta": {"schema_version": 2, "generated_at": "2026-12-21 06:00"},
+                   "episodes": [{"sector": "881125", "last_nine_date": "LIVE"}]},
+                  open(newer, "w", encoding="utf-8"))
+        try:
+            dob.LIVE_PATH, dob.STATIC_PATH = newer, new
+            dob._load.clear()
+            d = dob._load()
+            check("新live同schema更新时胜出", d["episodes"][0]["last_nine_date"] == "LIVE",
+                  str(d["_meta"]))
+        finally:
+            dob.LIVE_PATH, dob.STATIC_PATH = orig_live, orig_static
+            dob._load.clear()
+    except Exception as e:  # noqa: BLE001
+        check("_load版本选择可运行", False, f"{type(e).__name__}: {str(e)[:100]}")
+
 print(f"\n{len(PASS)} PASS / {len(FAIL)} FAIL")
 for n, dd in FAIL:
     print(f"  FAIL {n} {dd}")
