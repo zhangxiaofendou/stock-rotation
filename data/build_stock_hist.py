@@ -549,6 +549,11 @@ def build(codes, days: int = 400, workers: int = 8, max_codes: int = None,
             continue
         todo.append(c)
 
+    # 2026-12-20：按落后程度排序——最旧的先抓。限时预算下（150s）优先补齐落后最多的股票，
+    # 避免「轮到落后的已超时」导致部分个股永远停在旧日期（用户每次登录要看到最新）。
+    if ref:
+        todo.sort(key=lambda c: max_dates.get(c, ""))
+
     if not todo:
         stats["elapsed"] = round(time.time() - started, 1)
         return stats
@@ -669,11 +674,15 @@ def fill_full_market(min_stocks: int = 3000, max_rounds: int = 8,
     # 其余 AkShare 断连失败被跳过 → 数据永远新旧混杂、翻倍股榜单日期对不上。
     # 现在加新鲜度判据：抽样落后占比 >= stale_ratio 判陈旧，陈旧就不要走快路径，
     # 落到下面的多轮循环继续补（受 max_rounds / wall_clock / 连续无新增约束）。
+    # 2026-12-20：用户要求「每次登录都看到最新」——快路径的新鲜度判定收紧到
+    # 2%（原默认50%会漏掉「少数个股落后」：24%落后被判新鲜、只跑一轮补不完）。
+    # 只要 2% 以上个股落后就走多轮补齐；优先抓落后股（见 build() todo 排序）。
+    STRICT_STALE_RATIO = 0.02
     coverage_ok = stats["cached"] >= min_stocks
     fresh_ok = False
     if coverage_ok:
         try:
-            fresh_ok = not stock_hist_is_stale(force=True)[0]
+            fresh_ok = not stock_hist_is_stale(force=True, stale_ratio=STRICT_STALE_RATIO)[0]
         except Exception:  # noqa: BLE001
             fresh_ok = False  # 判定失败保守走多轮补，不因异常跳过修复
     if coverage_ok and fresh_ok:
@@ -712,7 +721,7 @@ def fill_full_market(min_stocks: int = 3000, max_rounds: int = 8,
         # 2026-11-23：达标判据加新鲜度——数量够但数据旧不能算补齐。
         # force=True 绕过 5 分钟缓存，反映本轮刚补的结果。
         try:
-            fresh = not stock_hist_is_stale(force=True)[0]
+            fresh = not stock_hist_is_stale(force=True, stale_ratio=STRICT_STALE_RATIO)[0]
         except Exception:  # noqa: BLE001
             fresh = False
         if stats["cached"] >= min_stocks and fresh and not cycle_index_stale():

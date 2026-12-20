@@ -797,6 +797,15 @@ def main():
     print("买入/持有行业走势 + 上一轮上涨周期翻倍个股 自检")
     print("=" * 70)
 
+    # 2026-12-20：补齐必须「优先抓落后股」+「2%严格阈值」，否则少数落后永不更新
+    import pathlib as _pl
+    _bsh_src = _pl.Path("data/build_stock_hist.py").read_text(encoding="utf-8")
+    check("补齐时优先抓落后股（todo按末日排序）",
+          "todo.sort(key=lambda c: max_dates.get(c, \"\"))" in _bsh_src, "")
+    check("fill_full_market用严格2%新鲜度阈值",
+          "STRICT_STALE_RATIO = 0.02" in _bsh_src
+          and "stale_ratio=STRICT_STALE_RATIO" in _bsh_src, "")
+
     # 2026-12-14：翻倍股卡片日期标年份（同年省略结束日年份、跨年完整）
     # 注意：此处不能 import rotation——main 后面会 reload 它并 patch mock，
     # 提前 import 会固定模块级常量、破坏后续 fixture（曾致 13 项假 FAIL）。
