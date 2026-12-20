@@ -94,7 +94,9 @@ class SeedVersionTest(unittest.TestCase):
         df = pd.read_parquet(d / "000001.parquet")
         self.assertAlmostEqual(float(df["close"].iloc[0]), 10.0,
                                "持久卷落后时应被种子包覆盖")
-        self.assertEqual(self.ssd._read_applied_manifest()["data_end"], "2026-11-19")
+        # 2026-12-20：逐文件比对模式下刻意不写「已应用」标记——
+        # 否则后台中断只补部分时，剩余落后个股永远不再补。改为验证覆盖成功即可。
+        self.assertTrue(out["restored"] >= 2, "落后文件应被逐文件补齐")
 
     def test_same_version_no_overwrite(self):
         """版本相同 → 幂等不覆盖。"""

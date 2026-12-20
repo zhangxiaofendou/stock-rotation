@@ -313,8 +313,41 @@ def _render_episode(ep, is_mine=False, my_stocks=None, my_holdings_map=None):
                             key=f"dotrend_{ep.get('id')}_{s.get('code')}")
 
 
+@st.cache_data(ttl=300, show_spinner=False)
+def seed_diagnosis():
+    """诊断角标：个股数据末日 / 种子包版本 / 已应用版本（2026-12-20 加，
+    用于一眼确认云端究竟读到哪版数据，避免反复猜缓存/部署）。"""
+    out = {"stock_end": "—", "seed_gen": "—", "applied_gen": "—", "n_files": 0}
+    try:
+        import glob as _glob
+        from data.seed_stock_data import _seed_manifest, _read_applied_manifest, _iter_seed_parts
+        files = sorted(_glob.glob(os.path.join(STOCK_DIR, "*.parquet")))
+        out["n_files"] = len(files)
+        picks = files[::max(1, len(files) // 40)][:40]  # 抽样40只，约0.1秒
+        ends = []
+        for f in picks:
+            try:
+                d = pd.read_parquet(f, columns=["date"])
+                if not d.empty:
+                    ends.append(str(d["date"].max())[:10])
+            except Exception:  # noqa: BLE001
+                continue
+        if ends:
+            out["stock_end"] = max(ends)
+        sm = _seed_manifest(_iter_seed_parts())
+        out["seed_gen"] = str(sm.get("generated_at") or "—")
+        out["applied_gen"] = str(_read_applied_manifest().get("generated_at") or "—")
+    except Exception:  # noqa: BLE001
+        pass
+    return out
+
+
 def render():
     st.title("🔻 底背离跟踪")
+    _dg = seed_diagnosis()
+    st.caption(f"🔧 数据诊断：个股数据至 **{_dg['stock_end']}** · "
+               f"种子包版本 {_dg['seed_gen']} · 已应用 {_dg['applied_gen']} · "
+               f"个股文件 {_dg['n_files']} 只（若「数据至」落后，说明云端个股日线未更新到最新）")
     st.caption(
         "板块出现⑨底背离后建档，跟踪其「上一周期涨幅≥80% 且 触发日回撤≥50%」的个股每日走势，"
         "直到板块出现顶部信号（①领涨减速 / ④强转弱）才结束。"

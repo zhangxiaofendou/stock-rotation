@@ -353,9 +353,11 @@ def restore_seed_if_needed(force: bool = False) -> dict:
             result["parts"] += 1
 
         result["total"] = sum(1 for _ in stock_dir.glob("*.parquet"))
-        # 版本标记：本轮确实释放/覆盖过，就记录已应用的种子包版本，
-        # 避免每次启动都重复覆盖（幂等）。
-        if seed_m and (result["restored"] or result["index"] or result["names"]):
+        # 版本标记：本轮确实释放/覆盖过，就记录已应用的种子包版本，避免重复覆盖。
+        # 2026-12-20 修复：逐文件比对模式下**不写标记**——旧逻辑只要补了任意一只就
+        # 标记整包已应用；若后台中断只补2只，剩余落后个股永远不再补（用户截图8只只补2只）。
+        # 比对本身幂等（已最新的会 continue 不写盘），代价是每会话启动时一次后台比对。
+        if seed_m and not per_file_refresh and (result["restored"] or result["index"] or result["names"]):
             _write_applied_manifest(seed_m)
         # 幂等：本轮没有实际释放任何东西就返回 skip
         if result["restored"] or result["index"] or result["names"]:
