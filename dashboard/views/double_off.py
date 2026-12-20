@@ -270,6 +270,50 @@ def split_holdings_in_episode(ep_stocks, held_here):
     return tracked, untracked
 
 
+def sector_state_html(sector_code, states):
+    """板块当前九宫格状态徽标 HTML（确认版+机会版并排，2026-12-20 用户要求）。
+    纯函数：states 由调用方传入（{code: {state,raw_state,trend,date}}），便于自检。"""
+    import html as _html
+    row = (states or {}).get(str(sector_code)) or {}
+    conf = str(row.get("state") or "—")
+    raw = str(row.get("raw_state") or "—")
+    trend = str(row.get("trend") or "—")
+    sdate = str(row.get("date") or "—")
+    try:
+        from dashboard.components.state_card import STATE_COLORS, STATE_EMOJI, get_state_signal_color
+    except Exception:  # noqa: BLE001
+        STATE_COLORS, STATE_EMOJI = {}, {}
+        def get_state_signal_color(_s):  # noqa: ANN001
+            return "#9e9e9e"
+    c_color = STATE_COLORS.get(conf, "#9E9E9E")
+    r_color = STATE_COLORS.get(raw, "#9E9E9E")
+    c_emoji = STATE_EMOJI.get(conf, "")
+    r_emoji = STATE_EMOJI.get(raw, "")
+    esc = _html.escape
+    return (
+        "<div style='border:1px solid #e0e0e0;border-radius:8px;padding:8px 12px;margin:6px 0;"
+        "background:#fafafa;'>"
+        f"<div style='font-size:12px;color:#666;margin-bottom:4px;'>"
+        f"当前九宫格状态（数据截至 {esc(sdate)} · 趋势 {esc(trend)}）</div>"
+        f"<div style='display:inline-block;margin-right:18px;'>"
+        f"<span style='color:#888;font-size:11px;'>确认版</span> "
+        f"<b style='color:{c_color};font-size:14px;'>{c_emoji} {esc(conf)}</b></div>"
+        f"<div style='display:inline-block;'>"
+        f"<span style='color:#888;font-size:11px;'>机会版(未防抖)</span> "
+        f"<b style='color:{r_color};font-size:14px;'>{r_emoji} {esc(raw)}</b></div>"
+        "</div>"
+    )
+
+
+def _sector_states_once():
+    """取全部板块当前状态（news_mapping 自带 30 分钟缓存，避免每次 rerun 重算）。"""
+    try:
+        from dashboard.components.news_mapping import _sector_states
+        return _sector_states()
+    except Exception:  # noqa: BLE001
+        return {}
+
+
 def _render_episode(ep, is_mine=False, my_stocks=None, my_holdings_map=None):
     """单个事件卡片。is_mine=行业持仓；my_stocks=持仓个股；my_holdings_map={行业:[(代码,名)]}。"""
     my_stocks = my_stocks or set()
@@ -293,6 +337,9 @@ def _render_episode(ep, is_mine=False, my_stocks=None, my_holdings_map=None):
              f" · 触发 {ep.get('trigger_date')} {ep.get('trigger_state')}"
              f" · {len(ep.get('stocks', []))} 只{close_info}")
     with st.expander(label, expanded=(status == "tracking")):
+        # 2026-12-20：进入板块即显示该板块当前九宫格状态（确认版+机会版并排）
+        st.markdown(sector_state_html(ep.get("sector"), _sector_states_once()),
+                    unsafe_allow_html=True)
         # 我持有的该行业个股：即使未进跟踪名单也明确列出，避免"标题有💼但表格没有"的困惑
         held_here = my_holdings_map.get(str(ep.get("sector")), [])
         if held_here:

@@ -192,6 +192,18 @@ else:
     except Exception as e:  # noqa: BLE001
         check("页面兜底补全可运行", False, f"{type(e).__name__}: {str(e)[:100]}")
 
+    # 2026-12-20：进入板块显示当前九宫格状态（确认版+机会版并排）
+    try:
+        states = {"881101": {"state": "④强转弱", "raw_state": "⑥弱转强",
+                             "trend": "横盘", "date": "2026-12-18"}}
+        h = dob.sector_state_html("881101", states)
+        check("板块状态徽标含确认版状态", "④强转弱" in h and "确认版" in h, h[:120])
+        check("板块状态徽标含机会版状态", "⑥弱转强" in h and "机会版" in h, h[:120])
+        check("板块状态徽标含数据日期", "2026-12-18" in h, "")
+        check("板块状态徽标无数据时降级为—", "—" in dob.sector_state_html("999999", {}), "")
+    except Exception as e:  # noqa: BLE001
+        check("板块状态徽标可运行", False, f"{type(e).__name__}: {str(e)[:100]}")
+
 print(f"\n{len(PASS)} PASS / {len(FAIL)} FAIL")
 for n, dd in FAIL:
     print(f"  FAIL {n} {dd}")
