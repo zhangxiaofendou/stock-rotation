@@ -179,11 +179,12 @@ def split_trend_points(dates, closes, daily):
     return pre, post
 
 
-def _mini_trend(code, trigger_date, track_end, prior_peak_date, prior_peak, daily, key):
+def _mini_trend(code, trigger_date, track_end, prior_peak_date, prior_peak, daily, key,
+                mark_date=None):
     """展示触发日前6个月起的走势。
 
     - 灰线 = 触发前（回撤过程）；红/绿线 = 触发后（跟踪期）。
-    - 小三角标出上周期高点，竖线标出底背离触发日。
+    - 小三角标出上周期高点，竖线标出最近一次底背离触发日（mark_date，缺省=建档触发日）。
     - 读不到个股文件时，退化为只画 daily（触发后那段）。
     """
     dates, closes = _stock_window(code, trigger_date, track_end)
@@ -212,10 +213,11 @@ def _mini_trend(code, trigger_date, track_end, prior_peak_date, prior_peak, dail
         fig.add_trace(go.Scatter(x=[prior_peak_date], y=[float(prior_peak)],
                                  mode="markers", marker=dict(symbol="triangle-down", size=8, color="#185FA5"),
                                  name="上周期高点", hovertemplate="上周期高点 %{y:.2f}<extra></extra>"))
-    # 触发日竖线
-    if trigger_date in dates:
-        fig.add_vline(x=trigger_date, line_width=1, line_dash="dash", line_color="#E65100")
-        fig.add_annotation(x=trigger_date, y=max(closes), text="底背离", showarrow=False,
+    # 底背离竖线：标最近一次触发日（2026-12-21 用户要求）；缺省回退建档触发日
+    mark = mark_date or trigger_date
+    if mark in dates:
+        fig.add_vline(x=mark, line_width=1, line_dash="dash", line_color="#E65100")
+        fig.add_annotation(x=mark, y=max(closes), text="底背离", showarrow=False,
                            yshift=8, font=dict(size=9, color="#E65100"))
 
     fig.update_layout(height=150, margin=dict(l=8, r=8, t=16, b=8),
@@ -405,9 +407,17 @@ def _render_episode(ep, is_mine=False, my_stocks=None, my_holdings_map=None):
     close_info = ""
     if status == "closed":
         close_info = f" · 结束 {ep.get('close_date')}（{ep.get('close_state')}）"
+    # 2026-12-21：显示建档触发日 + 最近一次底背离日（若不同），图上竖线标最近一次
+    last_nine = ep.get("last_nine_date") or ep.get("trigger_date")
+    nine_dates = ep.get("nine_dates") or []
+    if last_nine and last_nine != ep.get("trigger_date"):
+        nine_info = f" · 触发 {ep.get('trigger_date')}（建档）→ 最近⑨ {last_nine}"
+        if len(nine_dates) > 1:
+            nine_info += f" · 共{len(nine_dates)}次"
+    else:
+        nine_info = f" · 触发 {ep.get('trigger_date')} {ep.get('trigger_state')}"
     label = (f"{mine}{badge} | {ep.get('sector_name')}（{ep.get('sector')}）"
-             f" · 触发 {ep.get('trigger_date')} {ep.get('trigger_state')}"
-             f" · {len(ep.get('stocks', []))} 只{close_info}")
+             f"{nine_info} · {len(ep.get('stocks', []))} 只{close_info}")
     with st.expander(label, expanded=(status == "tracking")):
         # 2026-12-20：进入板块即显示该板块当前九宫格状态（确认版+机会版并排）
         # 2026-12-20 晚：加金叉启动标记（MA5上穿MA10且5/10站上MA20，回测验证通过）
@@ -446,7 +456,8 @@ def _render_episode(ep, is_mine=False, my_stocks=None, my_holdings_map=None):
                            f" · 数据至 {_last}")
                 _mini_trend(s.get("code"), ep.get("trigger_date"), ep.get("track_end"),
                             s.get("prior_peak_date"), s.get("prior_peak"), s.get("daily"),
-                            key=f"dotrend_{ep.get('id')}_{s.get('code')}")
+                            key=f"dotrend_{ep.get('id')}_{s.get('code')}",
+                            mark_date=last_nine)
 
 
 @st.cache_data(ttl=300, show_spinner=False)

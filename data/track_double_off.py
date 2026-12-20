@@ -100,6 +100,23 @@ def load_state_series(sm, code):
         return None
 
 
+def nine_trigger_dates(dates, states, start, end, trigger_states=None):
+    """事件窗口内所有「底背离触发日」（每次从非触发态进入触发态的那一天）。
+
+    纯函数便于自检。start/end 为索引区间（含 start、不含 end）。
+    返回按日期升序的列表（含首次触发日 dates[start]）。
+    """
+    trigger_states = trigger_states or TRIGGER_STATES
+    out = []
+    prev_trigger = False
+    for k in range(start, min(end, len(states))):
+        is_trigger = states[k] in trigger_states
+        if is_trigger and not prev_trigger:
+            out.append(dates[k])
+        prev_trigger = is_trigger
+    return out
+
+
 def build_tracking():
     from model.state_machine import StateMachine
     from data.storage.parquet_store import ParquetStore
@@ -156,6 +173,12 @@ def build_tracking():
                     break
             track_end = dates[end_idx] if end_idx is not None else stock_last_date
             status = "closed" if end_idx is not None else "tracking"
+            # 2026-12-21：记录本事件窗口内**每一次**底背离触发日（含首次）。
+            # 同一事件可能多次重回⑨（如汽车整车建档08-21后又12-09再触发），
+            # 最近一次=最后一个，供页面标题/走势图竖线标记用。
+            episode_end_idx = end_idx if end_idx is not None else n_dates
+            nines = nine_trigger_dates(dates, states, i, episode_end_idx)
+            last_nine = nines[-1] if nines else dt
 
             # 选股：触发日之前已有 ≥80% 周期，且当日回撤 ≥50%
             picks = []
@@ -197,6 +220,8 @@ def build_tracking():
                     "sector_name": _sector_name(sec),
                     "trigger_date": dt,
                     "trigger_state": states[i],
+                    "nine_dates": nines,          # 本事件窗口内所有⑨触发日（升）
+                    "last_nine_date": last_nine,  # 最近一次⑨触发日（图竖线/标题用）
                     "status": status,
                     "close_date": dates[end_idx] if end_idx is not None else None,
                     "close_state": end_state,
@@ -210,6 +235,7 @@ def build_tracking():
     payload = {
         "_meta": {
             "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "schema_version": 2,  # v2(2026-12-21)：事件加 nine_dates/last_nine_date
             "data_end": stock_last_date,
             "params": {
                 "trigger_states": sorted(TRIGGER_STATES),

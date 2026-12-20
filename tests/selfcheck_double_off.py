@@ -232,6 +232,40 @@ else:
     except Exception as e:  # noqa: BLE001
         check("金叉启动标记可运行", False, f"{type(e).__name__}: {str(e)[:100]}")
 
+    # 2026-12-21：记录每一次底背离触发日 + 图上标最近一次
+    try:
+        from data.track_double_off import nine_trigger_dates
+        dts = ["d1", "d2", "d3", "d4", "d5", "d6", "d7"]
+        sts = ["⑨底背离", "⑨底背离", "⑤中性震荡", "⑨底背离",
+               "⑨底背离", "④强转弱", "⑨底背离"]
+        check("⑨触发日连续合并为一次", nine_trigger_dates(dts, sts, 0, 5) == ["d1", "d4"],
+              str(nine_trigger_dates(dts, sts, 0, 5)))
+        check("⑨触发日离开再回来算新的一次", nine_trigger_dates(dts, sts, 0, 7) == ["d1", "d4", "d7"],
+              str(nine_trigger_dates(dts, sts, 0, 7)))
+        check("⑨触发日窗口裁剪", nine_trigger_dates(dts, sts, 3, 7) == ["d4", "d7"],
+              str(nine_trigger_dates(dts, sts, 3, 7)))
+        # 生成数据里事件都带 nine_dates/last_nine_date（若 JSON 已重建）
+        try:
+            from config.settings import PERSIST_DIR as _PD
+            tp = os.path.join(str(_PD), "double_off_tracking.json")
+            if not os.path.exists(tp):
+                tp = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                  "config", "double_off_tracking.json")
+            dd = json.load(open(tp, encoding="utf-8"))
+            eps = dd.get("episodes") or []
+            with_last = [e for e in eps if e.get("last_nine_date")]
+            check("事件含最近⑨日期字段", len(with_last) == len(eps) and len(eps) > 0,
+                  f"{len(with_last)}/{len(eps)}")
+            multi = [e for e in eps if len(e.get("nine_dates") or []) > 1]
+            check("至少有多事件记录多次⑨", len(multi) > 0, f"{len(multi)}个多次触发事件")
+            valid = all(e["last_nine_date"] == (e.get("nine_dates") or [None])[-1]
+                        for e in eps if e.get("last_nine_date"))
+            check("最近⑨=触发日列表最后一个", valid, "")
+        except Exception as e:  # noqa: BLE001
+            check("JSON九日期字段可运行", False, f"{type(e).__name__}: {str(e)[:100]}")
+    except Exception as e:  # noqa: BLE001
+        check("⑨触发日自检可运行", False, f"{type(e).__name__}: {str(e)[:100]}")
+
 print(f"\n{len(PASS)} PASS / {len(FAIL)} FAIL")
 for n, dd in FAIL:
     print(f"  FAIL {n} {dd}")
