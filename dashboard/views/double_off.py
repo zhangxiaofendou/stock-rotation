@@ -304,7 +304,7 @@ def _stock_golden(code):
 def build_stock_rows(stocks, my_stocks, golden_map=None):
     """事件内个股表格：按触发日回撤降序，持仓股💼标记（不再强制置顶）。纯函数便于自检。
 
-    golden_map: {code: (确认日, 距今天数)}，金叉启动的个股加「🔥金叉启动」标记。
+    golden_map: {code: (确认日, 距今天数)}，金叉启动的个股加「🔥金叉启动 日期」标记。
     """
     ordered = sort_stocks_by_drawdown(stocks)
     golden_map = golden_map or {}
@@ -313,7 +313,8 @@ def build_stock_rows(stocks, my_stocks, golden_map=None):
         held = str(s.get("code")) in my_stocks
         cum = _cum_pct(s.get("daily"))
         g = golden_map.get(str(s.get("code")))
-        gold = "🔥金叉启动" if g else "—"
+        # 2026-12-21：个股金叉启动也标注确认日（与板块徽标一致）
+        gold = f"🔥金叉启动 {str(g[0])[:10]}" if g else "—"
         rows.append({
             "个股": f"{'💼 ' if held else ''}{s.get('name')}（{s.get('code')}）",
             "上周期涨幅": f"{s.get('prior_gain', 0) * 100:.0f}%",

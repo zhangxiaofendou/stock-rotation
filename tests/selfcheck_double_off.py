@@ -228,6 +228,8 @@ else:
         r2 = build_stock_rows(fake_stocks, my_stocks=set(), golden_map={"600002": ("2026-12-16", 2)})
         check("个股表格含金叉启动列", "金叉启动" in r2[0], str(list(r2[0].keys())))
         check("金叉个股标🔥", any("🔥" in row["金叉启动"] for row in r2), str([x["金叉启动"] for x in r2]))
+        check("个股金叉标注确认日", any("2026-12-16" in row["金叉启动"] for row in r2),
+              str([x["金叉启动"] for x in r2]))
         check("非金叉个股标—", any(row["金叉启动"] == "—" for row in r2), str([x["金叉启动"] for x in r2]))
     except Exception as e:  # noqa: BLE001
         check("金叉启动标记可运行", False, f"{type(e).__name__}: {str(e)[:100]}")
