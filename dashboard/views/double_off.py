@@ -233,9 +233,19 @@ def sort_episodes(episodes, mine_codes):
     return show
 
 
+def sort_stocks_by_drawdown(stocks):
+    """事件内个股按「触发日回撤」从大到小排（2026-12-20 用户要求）。纯函数便于自检。"""
+    def _dd(s):
+        try:
+            return float(s.get("drawdown_at_trigger") or 0)
+        except (TypeError, ValueError):
+            return 0.0
+    return sorted(stocks, key=_dd, reverse=True)
+
+
 def build_stock_rows(stocks, my_stocks):
-    """事件内个股表格：持仓股💼标记并排到最前。纯函数便于自检。"""
-    ordered = sorted(stocks, key=lambda s: str(s.get("code")) not in my_stocks)
+    """事件内个股表格：按触发日回撤降序，持仓股💼标记（不再强制置顶）。纯函数便于自检。"""
+    ordered = sort_stocks_by_drawdown(stocks)
     rows = []
     for s in ordered:
         held = str(s.get("code")) in my_stocks
@@ -296,8 +306,7 @@ def _render_episode(ep, is_mine=False, my_stocks=None, my_holdings_map=None):
         rows = build_stock_rows(ep.get("stocks", []), my_stocks)
         st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
         # 逐股迷你走势（持仓股也排前，与表格一致）
-        draw_stocks = sorted(ep.get("stocks", []),
-                             key=lambda s: str(s.get("code")) not in my_stocks)
+        draw_stocks = sort_stocks_by_drawdown(ep.get("stocks", []))
         cols = st.columns(min(3, max(1, len(draw_stocks))))
         for i, s in enumerate(draw_stocks):
             with cols[i % len(cols)]:

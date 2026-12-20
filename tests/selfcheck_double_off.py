@@ -134,10 +134,18 @@ else:
              "prior_peak_date": "2026-02-01", "drawdown_at_trigger": 55},
         ]
         r = build_stock_rows(fake_stocks, my_stocks={"600002"})
-        check("持仓个股排到表格最前", r[0]["个股"].endswith("600002）"), str([x["个股"] for x in r]))
-        check("持仓个股带💼标记", "💼" in r[0]["个股"], str(r[0]))
-        check("非持仓个股无标记", "💼" not in r[1]["个股"], str(r[1]))
+        # 2026-12-20：改为按回撤降序（600001回撤60 > 600002回撤55）
+        check("个股按回撤从大到小排", r[0]["个股"].endswith("600001）"), str([x["个股"] for x in r]))
+        check("持仓个股带💼标记（不置顶）", "💼" in r[1]["个股"], str(r[1]))
+        check("非持仓个股无标记", "💼" not in r[0]["个股"], str(r[0]))
         check("无冗余的『我的持仓』列", "我的持仓" not in r[0], str(list(r[0].keys())))
+        from dashboard.views.double_off import sort_stocks_by_drawdown
+        mixed = [{"code": "a", "drawdown_at_trigger": 30},
+                 {"code": "b", "drawdown_at_trigger": "72"},
+                 {"code": "c", "drawdown_at_trigger": None},
+                 {"code": "d"}]
+        order = [x["code"] for x in sort_stocks_by_drawdown(mixed)]
+        check("回撤排序含字符串/None容错", order == ["b", "a", "c", "d"], str(order))
     except Exception as e:  # noqa: BLE001
         check("个股持仓标记可运行", False, f"{type(e).__name__}: {str(e)[:100]}")
 
