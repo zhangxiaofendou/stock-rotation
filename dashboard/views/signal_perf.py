@@ -50,9 +50,19 @@ def _render_recon_result(r: dict):
             column_config={
                 "命中新闻": st.column_config.TextColumn(
                     "命中新闻", width="large",
-                    help="包含该板块命中词的新闻原句（来自朝闻天下摘要）"),
+                    help="包含该板块命中词的新闻原句（完整版见下方「命中新闻全文」）"),
             },
         )
+        # 2026-12-20：表格列宽有限会截断长新闻，这里按板块分组完整展示每条新闻（不截断）
+        with st.expander("📰 命中新闻全文（按板块，完整不截断）", expanded=True):
+            for m in r["matched"]:
+                news_list = m.get("news") or []
+                if not news_list:
+                    continue
+                st.markdown(f"**{m['sector_name']}（{m['sector_code'] or '?'}）**"
+                            f" · 命中词：{'、'.join(m['words'])}")
+                for s in news_list:
+                    st.markdown(f"- {s}")
         if not r.get("states_ok"):
             st.caption("九宫格状态暂不可用（板块指标数据未就绪），仅展示新闻词与板块的关联。")
         st.caption(

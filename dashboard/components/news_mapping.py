@@ -135,8 +135,9 @@ def match_text(text: str, words: dict, items: list | None = None) -> list:
         if word in seen_words:
             continue
         seen_words.add(word)
-        # 命中该词的新闻原句（保留条目顺序，最多 5 条，避免表格过长）
-        news = [s for s in item_list if word in s][:5] if item_list else []
+        # 命中该词的新闻原句（全部返回；2026-12-20 去掉原5条上限，
+        # 页面改在表格下方按板块完整展示，用户要求看到全部新闻内容）
+        news = [s for s in item_list if word in s] if item_list else []
         hits.append({
             "word": word,
             "sector_names": list(sector_names or []),
