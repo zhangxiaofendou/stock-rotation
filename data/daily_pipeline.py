@@ -770,9 +770,9 @@ def main():
         # 提示手动粘贴兜底。与第 11 步同理：失败仅记日志，不影响主管线。
         try:
             from data.fetch_zwtx_titles import refresh_live_titles
-            # 2026-12-20：抓最近12期（原6期信息不全）。央视网接口偶发只回旧期，
-            # 12期能提高覆盖到最新交易日的概率；页面另有静态兜底防波动。
-            zt = refresh_live_titles(eps=12)
+            # 2026-12-20：抓最近24期（约覆盖过去8天/一周）。用户要求看过去一周新闻，
+            # 原12期只有4天。央视网每天约3期，24期≈8天；页面另有静态兜底防波动。
+            zt = refresh_live_titles(eps=24)
             if zt.get("ok"):
                 _step(
                     f"朝闻摘要: ok({zt.get('episodes')}期/{zt.get('dates')}天/至{zt.get('latest_date')})"

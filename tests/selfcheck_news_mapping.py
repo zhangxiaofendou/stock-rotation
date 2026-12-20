@@ -270,9 +270,10 @@ def main():
 
     # ---- 7 mock 真机渲染 _render_news_recon ----
     from dashboard.views import signal_perf as view
-    seen = {"dfs": [], "captions": [], "infos": [], "warnings": []}
+    seen = {"dfs": [], "captions": [], "infos": [], "warnings": [], "md": []}
 
     stm = MagicMock()
+    stm.markdown.side_effect = lambda s, **kw: seen["md"].append(str(s))
     stm.dataframe.side_effect = lambda df, **kw: seen["dfs"].append(df)
     stm.caption.side_effect = lambda s, **kw: seen["captions"].append(str(s))
     stm.info.side_effect = lambda s, **kw: seen["infos"].append(str(s))
@@ -292,13 +293,18 @@ def main():
                return_value={"300750": ("电池", "881281")}):
         view._render_news_recon()
 
-    ck(len(seen["dfs"]) >= 1, "mock 渲染：命中板块表调用了 st.dataframe")
-    if seen["dfs"]:
-        cols = set(seen["dfs"][0].columns)
-        ck({"确认版状态", "机会版状态"}.issubset(cols), "mock 渲染：双版本状态列齐备")
-        ck("命中新闻" in cols, "mock 渲染：表格含「命中新闻」列（用户要求展示命中内容）")
-        ck(not ({"买入", "卖出", "强度分", "排名", "建议"} & cols),
+    html_tables = [s for s in seen["md"] if "<table" in s and "<thead" in s]
+    ck(len(html_tables) >= 1, "mock 渲染：命中板块用 HTML 表格渲染")
+    if html_tables:
+        ht = html_tables[0]
+        ck("命中新闻" in ht and "确认版状态" in ht and "机会版状态" in ht,
+           "mock 渲染：表头含命中新闻+双版本状态列")
+        ck("overflow-x:auto" in ht, "mock 渲染：表格可横向滚动")
+        ck(not ({"买入", "卖出", "强度分", "排名", "建议"} & set(ht.split())),
            "mock 渲染：表内无买卖/打分列")
+    expander_labels = [str(c.args[0]) for c in stm.expander.call_args_list if c.args]
+    ck(not any("命中新闻全文" in x for x in expander_labels),
+       "mock 渲染：不再用 expander 重复展示新闻（用户要求不重复）")
     ck(any("不构成投资建议" in c for c in seen["captions"] + seen["infos"]),
        "mock 渲染：页面展示免责口径")
 

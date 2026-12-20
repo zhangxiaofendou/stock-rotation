@@ -21,6 +21,43 @@ from dashboard.components import breadth_charts as charts
 from dashboard.components import news_mapping as nmap
 
 
+def news_table_html(matched: list, latest_date: str, states_date: str) -> str:
+    """把命中板块渲染成单个 HTML 表格：命中新闻完整列出（<br> 换行），
+    外层横向滚动。2026-12-20 用户要求「表格里显示完整、不要重复、覆盖过去一周」。"""
+    import html as _html
+    esc = _html.escape
+    heads = ["板块", "命中词", "确认版状态", "机会版状态", "趋势", "新闻日期", "命中新闻"]
+    parts = ["<div style='overflow-x:auto;width:100%;'>",
+             "<table style='border-collapse:collapse;width:100%;font-size:13px;'>",
+             "<thead><tr>"]
+    for h in heads:
+        parts.append(f"<th style='border:1px solid #ddd;padding:6px 8px;text-align:left;"
+                     f"white-space:nowrap;background:#f5f5f5;'>{esc(h)}</th>")
+    parts.append("</tr></thead><tbody>")
+    for m in matched:
+        news_list = m.get("news") or []
+        news_html = "<br>".join("· " + esc(s) for s in news_list) if news_list else "—"
+        cells = [
+            f"{esc(m['sector_name'])}（{esc(str(m['sector_code'] or '?'))}）",
+            esc("、".join(m["words"])),
+            esc(m["state"] or "—"),
+            esc(m["raw_state"] or "—"),
+            esc(m["trend"] or "—"),
+            esc(latest_date or "—"),
+            news_html,
+        ]
+        parts.append("<tr>")
+        for i, c in enumerate(cells):
+            # 最后一列（命中新闻）给固定较宽宽度、允许换行，其余不换行
+            style = ("border:1px solid #ddd;padding:6px 8px;vertical-align:top;min-width:520px;"
+                     if i == len(cells) - 1 else
+                     "border:1px solid #ddd;padding:6px 8px;vertical-align:top;white-space:nowrap;")
+            parts.append(f"<td style='{style}'>{c}</td>")
+        parts.append("</tr>")
+    parts.append("</tbody></table></div>")
+    return "".join(parts)
+
+
 def _render_recon_result(r: dict):
     """对账结果统一渲染（live 抓取与手动粘贴共用）。"""
     if not r.get("matched") and not r.get("companies"):
@@ -28,42 +65,11 @@ def _render_recon_result(r: dict):
                 "未命中不代表没有行业含义——可以换用更具体的行业词再试。")
         return
     if r.get("matched"):
-        import pandas as pd
-        rows = []
-        for m in r["matched"]:
-            news_list = m.get("news") or []
-            # 命中新闻原句：每条一行，最多 5 条（build_recon 已截断）
-            news_text = "\n".join("· " + s for s in news_list) if news_list else "—"
-            rows.append({
-                "板块": "%s（%s）" % (m["sector_name"], m["sector_code"] or "?"),
-                "命中词": "、".join(m["words"]),
-                "确认版状态": m["state"] or "—",
-                "机会版状态": m["raw_state"] or "—",
-                "趋势": m["trend"] or "—",
-                # 2026-12-20：按用户要求显示新闻发布日期（最新一期），而非状态快照的数据日期
-                "新闻日期": r.get("latest_date") or "—",
-                "命中新闻": news_text,
-            })
-        df = pd.DataFrame(rows)
         st.markdown("**命中板块与当前九宫格状态**（确认版=闸门+平滑，机会版=纯原始判定）")
-        st.dataframe(
-            df, width="stretch", hide_index=True,
-            column_config={
-                "命中新闻": st.column_config.TextColumn(
-                    "命中新闻", width="large",
-                    help="包含该板块命中词的新闻原句（完整版见下方「命中新闻全文」）"),
-            },
-        )
-        # 2026-12-20：表格列宽有限会截断长新闻，这里按板块分组完整展示每条新闻（不截断）
-        with st.expander("📰 命中新闻全文（按板块，完整不截断）", expanded=True):
-            for m in r["matched"]:
-                news_list = m.get("news") or []
-                if not news_list:
-                    continue
-                st.markdown(f"**{m['sector_name']}（{m['sector_code'] or '?'}）**"
-                            f" · 命中词：{'、'.join(m['words'])}")
-                for s in news_list:
-                    st.markdown(f"- {s}")
+        # 2026-12-20：单个 HTML 表格——命中新闻完整列出、横向可滚动，不再另开 expander 重复
+        st.markdown(news_table_html(r["matched"], r.get("latest_date") or "",
+                                    r.get("states_date") or ""),
+                    unsafe_allow_html=True)
         if not r.get("states_ok"):
             st.caption("九宫格状态暂不可用（板块指标数据未就绪），仅展示新闻词与板块的关联。")
         st.caption(
