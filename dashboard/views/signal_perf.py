@@ -40,7 +40,8 @@ def _render_recon_result(r: dict):
                 "确认版状态": m["state"] or "—",
                 "机会版状态": m["raw_state"] or "—",
                 "趋势": m["trend"] or "—",
-                "状态日期": r.get("states_date") or "—",
+                # 2026-12-20：按用户要求显示新闻发布日期（最新一期），而非状态快照的数据日期
+                "新闻日期": r.get("latest_date") or "—",
                 "命中新闻": news_text,
             })
         df = pd.DataFrame(rows)
@@ -66,8 +67,10 @@ def _render_recon_result(r: dict):
         if not r.get("states_ok"):
             st.caption("九宫格状态暂不可用（板块指标数据未就绪），仅展示新闻词与板块的关联。")
         st.caption(
-            "读法：新闻吹风的行业若处于⑨底背离/⑥弱转强，属于「低位被提及」；"
-            "处于④强转弱等高位则属于「已涨后被人尽皆知」。这只是阶段描述，不含涨跌预测。"
+            f"读法：新闻吹风的行业若处于⑨底背离/⑥弱转强，属于「低位被提及」；"
+            f"处于④强转弱等高位则属于「已涨后被人尽皆知」。这只是阶段描述，不含涨跌预测。"
+            f"（「新闻日期」= 新闻发布日；表内九宫格状态基于最近交易日 "
+            f"{r.get('states_date') or '—'} 收盘行情计算，非新闻当日）"
         )
     if r.get("companies"):
         import pandas as pd
