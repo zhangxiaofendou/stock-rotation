@@ -176,11 +176,13 @@ def main():
     for t in ["绩效总览", "路径分析", "信号明细", "失效预警"]:
         ck(f'"{t}"' not in active_tabs, "账本页签 %s 不在 tabs 列表" % t)
     ck(not dispatch, "无账本页签分发判断")
-    ck("板块生态观察" in page, "页面标题已改名")
+    ck("板块生态观察" in page, "页面标题仍在（视图文件保留供后台组件复用）")
     ck("不排序、不打分" in page, "页面声明不排序不打分")
     app = (ROOT / "dashboard" / "app.py").read_text(encoding="utf-8")
-    ck("板块生态观察" in app, "app.py 导航已改名")
-    ck('"信号绩效"' in app, "app.py 保留旧名兼容路由")
+    # 2026-12-20 用户要求删除「板块生态观察」页面入口（视图文件保留）
+    nav_line = next((ln for ln in app.splitlines() if "市场温度计" in ln and "[" in ln), "")
+    ck('"板块生态观察"' not in nav_line, "app.py 导航已移除板块生态观察")
+    ck('elif page in ("板块生态观察", "信号绩效")' not in app, "app.py 路由已移除板块生态观察")
 
     # ---- 6 防假绿：patch 成空数据后关键断言必须 FAIL ----
     with patch.object(snap, "available", return_value=False), \

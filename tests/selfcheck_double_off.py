@@ -204,6 +204,34 @@ else:
     except Exception as e:  # noqa: BLE001
         check("板块状态徽标可运行", False, f"{type(e).__name__}: {str(e)[:100]}")
 
+    # 2026-12-20 晚：金叉启动标记（MA5上穿MA10且5/10站上MA20，回测验证通过）
+    try:
+        import math
+        # 构造一段先跌后涨的序列：末端 MA5 上穿 MA10 且双线站上 MA20
+        n = 40
+        dates = [f"2026-01-{i+1:02d}" for i in range(28)] + [f"2026-02-{i+1:02d}" for i in range(12)]
+        closes = [100 - i for i in range(25)] + [76 + i * 2 for i in range(15)]  # 先跌后涨
+        g = dob.golden_cross_flag(dates, closes)
+        check("金叉启动能识别末端金叉", g is not None, str(g))
+        check("金叉启动返回确认日格式", bool(g) and len(g[0]) == 10 and g[1] >= 0, str(g))
+        # 纯下跌趋势不应有金叉
+        down = dob.golden_cross_flag(dates, [100 - i for i in range(n)])
+        check("单边下跌无金叉启动", down is None, str(down))
+        # 数据不足时降级
+        check("金叉数据不足降级为None", dob.golden_cross_flag(["2026-01-01"], [10.0]) is None, "")
+        # 板块徽标带金叉标记
+        h2 = dob.sector_state_html("881101", states, ("2026-12-16", 2))
+        check("板块徽标含🔥金叉启动", "🔥" in h2 and "金叉启动" in h2 and "2026-12-16" in h2, h2[:200])
+        h3 = dob.sector_state_html("881101", states, None)
+        check("无金叉时板块徽标不显示标记", "金叉启动" not in h3, "")
+        # 个股表格金叉列
+        r2 = build_stock_rows(fake_stocks, my_stocks=set(), golden_map={"600002": ("2026-12-16", 2)})
+        check("个股表格含金叉启动列", "金叉启动" in r2[0], str(list(r2[0].keys())))
+        check("金叉个股标🔥", any("🔥" in row["金叉启动"] for row in r2), str([x["金叉启动"] for x in r2]))
+        check("非金叉个股标—", any(row["金叉启动"] == "—" for row in r2), str([x["金叉启动"] for x in r2]))
+    except Exception as e:  # noqa: BLE001
+        check("金叉启动标记可运行", False, f"{type(e).__name__}: {str(e)[:100]}")
+
 print(f"\n{len(PASS)} PASS / {len(FAIL)} FAIL")
 for n, dd in FAIL:
     print(f"  FAIL {n} {dd}")

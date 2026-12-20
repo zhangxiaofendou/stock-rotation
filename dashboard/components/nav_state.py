@@ -70,10 +70,17 @@ def persistent_radio(key: str, options: list, label: str = "导航菜单", defau
     if key not in st.session_state:
         st.session_state[key] = qp
 
+    # 2026-12-20：会话里残留已删除页面名（如旧书签的「板块生态观察」）时，
+    # options.index 会抛 ValueError → 安全回退到默认值，避免整页崩溃。
+    cur = st.session_state[key]
+    if cur not in options:
+        cur = default if default in options else options[0]
+        st.session_state[key] = cur
+
     choice = st.radio(
         label,
         options,
-        index=options.index(st.session_state[key]),
+        index=options.index(cur),
         key=f"{key}__radio",
     )
 

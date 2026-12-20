@@ -243,19 +243,82 @@ def sort_stocks_by_drawdown(stocks):
     return sorted(stocks, key=_dd, reverse=True)
 
 
-def build_stock_rows(stocks, my_stocks):
-    """事件内个股表格：按触发日回撤降序，持仓股💼标记（不再强制置顶）。纯函数便于自检。"""
+def golden_cross_flag(dates, closes, lookback=20, ma_s=5, ma_m=10, ma_l=20):
+    """检测序列末端 lookback 日内是否出现「金叉启动」（纯函数，便于自检）。
+
+    金叉启动 = MA5 上穿 MA10，且此后 5 日内 MA5/MA10 都站上 MA20
+    （与回测 backtest_ma_cross.py 的 cross20 口径一致）。
+    返回 (确认日 YYYY-MM-DD, 距今交易日数) 或 None。
+    """
+    if not dates or not closes or len(dates) != len(closes) or len(closes) < ma_l + 2:
+        return None
+    s = pd.Series([float(x) for x in closes], dtype="float64")
+    a = s.rolling(ma_s).mean()
+    b = s.rolling(ma_m).mean()
+    c = s.rolling(ma_l).mean()
+    n = len(s)
+    start = max(ma_l + 1, n - lookback)
+    for j in range(start, n):
+        if pd.isna(a.iloc[j]) or pd.isna(b.iloc[j]) or pd.isna(a.iloc[j - 1]) or pd.isna(b.iloc[j - 1]):
+            continue
+        if not (a.iloc[j] >= b.iloc[j] and a.iloc[j - 1] < b.iloc[j - 1]):
+            continue
+        for x in range(j, min(j + 6, n)):
+            if pd.notna(c.iloc[x]) and a.iloc[x] > c.iloc[x] and b.iloc[x] > c.iloc[x]:
+                return (str(dates[x])[:10], n - 1 - x)
+    return None
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def _sector_golden(code):
+    """板块金叉启动：读 881 板块 K 线最近状态（缓存 10 分钟）。"""
+    try:
+        f = os.path.join(str(PARQUET_DIR), "index_hist", f"{code}.parquet")
+        if not os.path.exists(f):
+            return None
+        df = pd.read_parquet(f, columns=["日期", "收盘"]).dropna()
+        df["日期"] = pd.to_datetime(df["日期"]).dt.strftime("%Y-%m-%d")
+        df = df.sort_values("日期")
+        return golden_cross_flag(df["日期"].tolist(), [float(v) for v in df["收盘"]])
+    except Exception:  # noqa: BLE001
+        return None
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def _stock_golden(code):
+    """个股金叉启动：读个股 parquet 完整历史（不依赖 daily 起点，缓存 10 分钟）。"""
+    try:
+        path = os.path.join(STOCK_DIR, f"{code}.parquet")
+        if not os.path.exists(path):
+            return None
+        df = pd.read_parquet(path, columns=["date", "close"]).dropna(subset=["close"])
+        df["date"] = pd.to_datetime(df["date"]).dt.strftime("%Y-%m-%d")
+        df = df.sort_values("date")
+        return golden_cross_flag(df["date"].tolist(), [float(v) for v in df["close"]])
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def build_stock_rows(stocks, my_stocks, golden_map=None):
+    """事件内个股表格：按触发日回撤降序，持仓股💼标记（不再强制置顶）。纯函数便于自检。
+
+    golden_map: {code: (确认日, 距今天数)}，金叉启动的个股加「🔥金叉启动」标记。
+    """
     ordered = sort_stocks_by_drawdown(stocks)
+    golden_map = golden_map or {}
     rows = []
     for s in ordered:
         held = str(s.get("code")) in my_stocks
         cum = _cum_pct(s.get("daily"))
+        g = golden_map.get(str(s.get("code")))
+        gold = "🔥金叉启动" if g else "—"
         rows.append({
             "个股": f"{'💼 ' if held else ''}{s.get('name')}（{s.get('code')}）",
             "上周期涨幅": f"{s.get('prior_gain', 0) * 100:.0f}%",
             "前高日": s.get("prior_peak_date"),
             "触发日回撤": f"{s.get('drawdown_at_trigger', 0):.0f}%",
             "触发至今": "—" if cum is None else f"{cum:+.1f}%",
+            "金叉启动": gold,
         })
     return rows
 
@@ -270,9 +333,11 @@ def split_holdings_in_episode(ep_stocks, held_here):
     return tracked, untracked
 
 
-def sector_state_html(sector_code, states):
+def sector_state_html(sector_code, states, golden=None):
     """板块当前九宫格状态徽标 HTML（确认版+机会版并排，2026-12-20 用户要求）。
-    纯函数：states 由调用方传入（{code: {state,raw_state,trend,date}}），便于自检。"""
+    纯函数：states 由调用方传入（{code: {state,raw_state,trend,date}}），便于自检。
+    golden: 金叉启动的 (确认日, 距今天数) 或 None；有则显示🔥金叉启动标记。
+    """
     import html as _html
     row = (states or {}).get(str(sector_code)) or {}
     conf = str(row.get("state") or "—")
@@ -290,11 +355,18 @@ def sector_state_html(sector_code, states):
     c_emoji = STATE_EMOJI.get(conf, "")
     r_emoji = STATE_EMOJI.get(raw, "")
     esc = _html.escape
+    # 金叉启动标记（红底白字，A股涨红）
+    gold_html = ""
+    if golden:
+        gdate = esc(str(golden[0])[:10])
+        gold_html = (f"<span style='background:#c62828;color:#fff;border-radius:4px;"
+                     f"padding:2px 8px;font-size:12px;font-weight:bold;margin-left:10px;'>"
+                     f"🔥 金叉启动 {gdate}</span>")
     return (
         "<div style='border:1px solid #e0e0e0;border-radius:8px;padding:8px 12px;margin:6px 0;"
         "background:#fafafa;'>"
         f"<div style='font-size:12px;color:#666;margin-bottom:4px;'>"
-        f"当前九宫格状态（数据截至 {esc(sdate)} · 趋势 {esc(trend)}）</div>"
+        f"当前九宫格状态（数据截至 {esc(sdate)} · 趋势 {esc(trend)}）{gold_html}</div>"
         f"<div style='display:inline-block;margin-right:18px;'>"
         f"<span style='color:#888;font-size:11px;'>确认版</span> "
         f"<b style='color:{c_color};font-size:14px;'>{c_emoji} {esc(conf)}</b></div>"
@@ -338,7 +410,9 @@ def _render_episode(ep, is_mine=False, my_stocks=None, my_holdings_map=None):
              f" · {len(ep.get('stocks', []))} 只{close_info}")
     with st.expander(label, expanded=(status == "tracking")):
         # 2026-12-20：进入板块即显示该板块当前九宫格状态（确认版+机会版并排）
-        st.markdown(sector_state_html(ep.get("sector"), _sector_states_once()),
+        # 2026-12-20 晚：加金叉启动标记（MA5上穿MA10且5/10站上MA20，回测验证通过）
+        sector_gold = _sector_golden(ep.get("sector"))
+        st.markdown(sector_state_html(ep.get("sector"), _sector_states_once(), sector_gold),
                     unsafe_allow_html=True)
         # 我持有的该行业个股：即使未进跟踪名单也明确列出，避免"标题有💼但表格没有"的困惑
         held_here = my_holdings_map.get(str(ep.get("sector")), [])
@@ -350,7 +424,13 @@ def _render_episode(ep, is_mine=False, my_stocks=None, my_holdings_map=None):
                 st.info("💼 你持有的 **" + "、".join(untracked) +
                         "** 不在此名单中（未满足「上周期涨幅≥80% 且触发日回撤≥50%」的筛选条件）")
         # 事件摘要：各股累计表现。我持仓的个股💼标记并排到表格最前（2026-12-06 用户要求）
-        rows = build_stock_rows(ep.get("stocks", []), my_stocks)
+        # 2026-12-20 晚：个股也加金叉启动标记
+        stock_golden = {}
+        for s in ep.get("stocks", []):
+            g = _stock_golden(str(s.get("code")))
+            if g:
+                stock_golden[str(s.get("code"))] = g
+        rows = build_stock_rows(ep.get("stocks", []), my_stocks, golden_map=stock_golden)
         st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
         # 逐股迷你走势（持仓股也排前，与表格一致）
         draw_stocks = sort_stocks_by_drawdown(ep.get("stocks", []))
