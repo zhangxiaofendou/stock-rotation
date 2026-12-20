@@ -142,10 +142,13 @@ def main():
 
     # ---- 4 live 路径 + 容错 ----
     real_titles_path = nm._titles_path
+    real_seed_path = nm.NEWS_SEED_PATH
     tmpdir = tempfile.mkdtemp()
     fx = Path(tmpdir) / "zwtx_latest.json"
     fx.write_text(json.dumps(FIXTURE_TITLES, ensure_ascii=False), encoding="utf-8")
+    no_seed = Path(tmpdir) / "__no_seed__.json"  # 隔离静态兜底，本节只测 live 路径
     try:
+        nm.NEWS_SEED_PATH = no_seed
         nm._titles_path = lambda: fx
         nm.clear_cache()
         ck(nm.titles_source() == "live", "live 文件存在时 source=live")
@@ -170,6 +173,38 @@ def main():
         ck(nm.titles_source() == "none", "titles 损坏 source=none")
     finally:
         nm._titles_path = real_titles_path
+        nm.NEWS_SEED_PATH = real_seed_path
+        nm.clear_cache()
+
+    # ---- 4b 静态兜底：live 数据日期落后于静态时用静态（2026-12-20）----
+    try:
+        old_live = Path(tmpdir) / "old_live.json"
+        old_live.write_text(json.dumps({
+            "_meta": {"generated_at": "2026-12-20 12:00:00"},
+            "dates": [{"date": "2026-11-14", "episodes": []}],
+        }, ensure_ascii=False), encoding="utf-8")
+        seed_ok = Path(tmpdir) / "seed_ok.json"
+        seed_ok.write_text(json.dumps({
+            "_meta": {"generated_at": "2026-12-20 12:00:00"},
+            "dates": [{"date": "2026-12-20", "episodes": []}],
+        }, ensure_ascii=False), encoding="utf-8")
+        nm._titles_path = lambda: old_live
+        nm.NEWS_SEED_PATH = seed_ok
+        nm.clear_cache()
+        ck(nm.load_latest_titles()["dates"][0]["date"] == "2026-12-20",
+           "live数据日期落后时用静态兜底")
+        # live 更新时仍用 live
+        new_live = Path(tmpdir) / "new_live.json"
+        new_live.write_text(json.dumps({
+            "_meta": {}, "dates": [{"date": "2026-12-21", "episodes": []}],
+        }, ensure_ascii=False), encoding="utf-8")
+        nm._titles_path = lambda: new_live
+        nm.clear_cache()
+        ck(nm.load_latest_titles()["dates"][0]["date"] == "2026-12-21",
+           "live数据更新时优先用live")
+    finally:
+        nm._titles_path = real_titles_path
+        nm.NEWS_SEED_PATH = real_seed_path
         nm.clear_cache()
 
     # ---- 5 抓取模块 ----

@@ -17,6 +17,10 @@ from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 MAP_PATH = PROJECT_ROOT / "config" / "news_sector_map.json"
+# 2026-12-20：随仓库发布的静态新闻兜底。央视网接口偶发只回旧期（如抓取时只拿到
+# 11-14），live 文件就会「生成时间新、数据日期旧」。页面在 live 数据日期落后于
+# 静态兜底时改用静态，保证每次登录看到的是最新完整数据。
+NEWS_SEED_PATH = PROJECT_ROOT / "config" / "news_zwtx_seed.json"
 
 # 缓存：(path, mtime_ns, size) -> dict。管线覆写后自动失效。
 _CACHE: dict = {}
@@ -66,11 +70,24 @@ def load_news_map() -> dict:
 
 
 def load_latest_titles() -> dict:
-    """每日管线抓取的摘要文件；缺失/损坏返回 EMPTY_TITLES。"""
-    d = _read_valid(_titles_path())
-    if not d or not isinstance(d.get("dates"), list):
-        return EMPTY_TITLES
-    return d
+    """每日管线抓取的摘要文件；live 数据日期落后于静态兜底时用静态（2026-12-20）。
+
+    live 缺失/损坏也退回静态兜底；两者都没有才返回 EMPTY_TITLES。
+    """
+    def _latest_date(d: dict) -> str:
+        return max((day.get("date") or "" for day in (d or {}).get("dates") or []), default="")
+
+    live = _read_valid(_titles_path())
+    seed = _read_valid(NEWS_SEED_PATH)
+    live_ok = bool(live) and isinstance(live.get("dates"), list)
+    seed_ok = bool(seed) and isinstance(seed.get("dates"), list)
+    if live_ok and seed_ok:
+        return live if _latest_date(live) >= _latest_date(seed) else seed
+    if live_ok:
+        return live
+    if seed_ok:
+        return seed
+    return EMPTY_TITLES
 
 
 def titles_source() -> str:
