@@ -264,6 +264,7 @@ def restore_seed_if_needed(force: bool = False) -> dict:
         # 种子包 data_end，且种子包版本比"已应用版本"新时，允许整体覆盖一次。
         # 保护：仅当持久卷确实整体落后才覆盖，避免降级云端更新的数据。
         overwrite = False
+        per_file_refresh = False  # 仅「种子包比已应用版本新」时逐文件比对末日
         seed_m = _seed_manifest(parts)
         if seed_m and not force:
             applied = _read_applied_manifest()
@@ -271,15 +272,13 @@ def restore_seed_if_needed(force: bool = False) -> dict:
             applied_gen = str(applied.get("generated_at") or "")
             seed_end = str(seed_m.get("data_end") or "")
             if seed_gen > applied_gen and seed_end:
-                try:
-                    from data.build_stock_hist import stock_hist_is_stale
-                    pv_stale, _ = stock_hist_is_stale(seed_end, sample=40)
-                    if pv_stale:
-                        overwrite = True
-                        need_stocks = True
-                        logger.info("种子包(%s)比持久卷新，整体覆盖旧个股文件", seed_end)
-                except Exception:  # noqa: BLE001
-                    pass
+                # 2026-12-20 修复：不再用「整体采样 40 只、落后≥50%」决定要不要处理——
+                # 该判定会漏掉「少数个股落后」（影视院线8只停12-14，整体只30%落后）。
+                # 只要种子包比已应用版本新，就进入逐文件比对（下面会逐只比末日，
+                # 只覆盖落后的，云端更新的不动），彻底消除局部陈旧死角。
+                need_stocks = True
+                per_file_refresh = True
+                logger.info("种子包(%s)比已应用版本新，进入逐文件末日比对", seed_end)
 
         # 2026-11-15 根因修复：云端持久卷可能残留「只含部分股票」的旧周期索引
         # （11-11 前云端自己抓的），个股补齐后旧索引不刷新 → 页面「已扫描 0/40」。
@@ -308,9 +307,26 @@ def restore_seed_if_needed(force: bool = False) -> dict:
                         if not need_stocks:
                             continue
                         target = stock_dir / name[len(_ZIP_STOCK_PREFIX):]
-                        if target.exists() and not overwrite:  # 默认绝不覆盖云端已有的
-                            continue
-                        target.write_bytes(z.read(name))
+                        if target.exists() and not overwrite and not per_file_refresh:
+                            continue  # 默认绝不覆盖云端已有的
+                        if target.exists() and not overwrite and per_file_refresh:
+                            # 2026-12-20 根因修复：整体采样判定（30%落后 < 50%阈值）会让
+                            # 「少数个股落后」永远不被覆盖（如影视院线8只停在12-14，
+                            # 而表格触发至今全—）。改为逐文件比对末日：种子包更新才覆盖，
+                            # 落后的补、云端更新的不动。只读 date 列，成本可控。
+                            try:
+                                import io as _io
+                                import pandas as _pd
+                                cur_end = str(_pd.read_parquet(target, columns=["date"])["date"].max())[:10] \
+                                    if target.stat().st_size else ""
+                                seed_end_one = str(_pd.read_parquet(
+                                    _io.BytesIO(z.read(name)), columns=["date"])["date"].max())[:10]
+                                if seed_end_one <= cur_end:
+                                    continue
+                            except Exception:  # noqa: BLE001
+                                continue  # 比对失败保守不动，绝不降级云端数据
+                        payload = z.read(name)
+                        target.write_bytes(payload)
                         result["restored"] += 1
                     elif name == _ZIP_INDEX and need_index:
                         # 过时/缺失的索引直接用种子包全量索引覆盖（need_index 已含 stale 判定）

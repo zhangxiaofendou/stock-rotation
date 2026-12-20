@@ -704,6 +704,28 @@ def test_seed_package(tmp: str):
         check("再次调用幂等（skip，无重复写盘）",
               r2["status"] == "skip" and r2["restored"] == 0, str(r2))
 
+        # 2026-12-20 根因回归：多数个股已新、少数落后（影视院线8只停12-14），
+        # 整体采样判定「30%落后<50%阈值」会漏掉。新逻辑逐文件比对末日，落后者补、新者不动。
+        old_file = c_parquet / "stock_hist" / "600002.parquet"
+        pd.DataFrame({"date": ["2026-01-01"], "close": [1.0]}).to_parquet(old_file, index=False)
+        newer_file = c_parquet / "stock_hist" / "600003.parquet"
+        pd.DataFrame({"date": ["2026-02-01"], "close": [9.0]}).to_parquet(newer_file, index=False)
+        # 让种子包版本「看起来更新」：把 applied manifest 的 generated_at 改旧
+        amp = seed._persist_manifest_path()
+        if amp.exists():
+            _am = json.loads(amp.read_text(encoding="utf-8"))
+            _am["generated_at"] = "2000-01-01T00:00:00"
+            amp.write_text(json.dumps(_am, ensure_ascii=False), encoding="utf-8")
+        with mock.patch.object(seed, "PARQUET_DIR", c_parquet), \
+             mock.patch.object(seed, "PERSIST_DIR", cloud), \
+             mock.patch.object(seed, "SEED_DIR", seed_dir), \
+             mock.patch.object(seed, "SEED_ZIP", seed_dir / "stock_data.zip"):
+            r4 = seed.restore_seed_if_needed()
+        _old_end = str(pd.read_parquet(old_file, columns=["date"])["date"].max())[:10]
+        _new_end = str(pd.read_parquet(newer_file, columns=["date"])["date"].max())[:10]
+        check("少数落后个股被逐文件补齐", _old_end == "2026-01-30", f"600002末日={_old_end}")
+        check("云端更新的个股不被降级", _new_end == "2026-02-01", f"600003末日={_new_end}")
+
         # 2026-11-28 根因回归：云端残留「残缺名称表」→ 必须被种子包补齐。
         # 场景：种子包名称表含 6 只，云端持久卷那份只剩 1 只（模拟翻倍股显示代码没名字）。
         # 旧逻辑 need_names=not exists → 文件存在就不补，残缺永远修不好。
