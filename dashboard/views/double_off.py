@@ -483,7 +483,8 @@ def seed_diagnosis():
     """诊断角标：个股数据末日 / 种子包版本 / 已应用版本（2026-12-20 加，
     用于一眼确认云端究竟读到哪版数据，避免反复猜缓存/部署）。"""
     out = {"stock_end": "—", "seed_gen": "—", "applied_gen": "—", "n_files": 0,
-           "track_schema": "—", "track_src": "—", "track_last9": 0}
+           "track_schema": "—", "track_src": "—", "track_last9": 0,
+           "fresh_cnt": 0, "fresh_total": 0}
     try:
         # 2026-12-21：跟踪JSON版本/来源诊断（确认云端是否读到含nine_dates的新版）
         _meta = (_load() or {}).get("_meta") or {}
@@ -516,7 +517,12 @@ def seed_diagnosis():
             except Exception:  # noqa: BLE001
                 continue
         if ends:
-            out["stock_end"] = max(ends)
+            # 2026-12-22：用「众数日」而非最大值——最大值会被少数新数据掩盖多数落后
+            from collections import Counter as _Counter
+            latest = _Counter(ends).most_common(1)[0][0]
+            out["stock_end"] = latest
+            out["fresh_total"] = len(ends)
+            out["fresh_cnt"] = sum(1 for e in ends if e >= latest)
         sm = _seed_manifest(_iter_seed_parts())
         out["seed_gen"] = str(sm.get("generated_at") or "—")
         out["applied_gen"] = str(_read_applied_manifest().get("generated_at") or "—")
@@ -528,9 +534,10 @@ def seed_diagnosis():
 def render():
     st.title("🔻 底背离跟踪")
     _dg = seed_diagnosis()
-    st.caption(f"🔧 数据诊断：个股数据至 **{_dg['stock_end']}** · "
+    st.caption(f"🔧 数据诊断：个股数据至 **{_dg['stock_end']}**（抽样 "
+               f"{_dg['fresh_cnt']}/{_dg['fresh_total']} 只到该日）· "
                f"种子包版本 {_dg['seed_gen']} · 已应用 {_dg['applied_gen']} · "
-               f"个股文件 {_dg['n_files']} 只（若「数据至」落后，说明云端个股日线未更新到最新）")
+               f"个股文件 {_dg['n_files']} 只（若比例不满，说明部分个股日线未更新到最新）")
     st.caption(f"🔧 跟踪数据：schema v{_dg['track_schema']} · 来源 {_dg['track_src']} · "
                f"含最近⑨日期 {_dg['track_last9']} 个（若 schema<2 或来源=live 且含⑨=0，"
                f"说明持久卷残留旧数据，请清 `double_off_tracking.json` 后重启）")
