@@ -33,12 +33,13 @@ def run(cmd, cwd, capture=True):
 
 def main():
     no_deploy = "--no-deploy" in sys.argv
-    # 1) 主仓提交种子包
-    code, out = run('git add data/seed/stock_data_part*.zip && '
-                    'git commit -m "每日种子包保鲜(自动)"', ROOT)
-    if "nothing to commit" in out:
+    # 1) 主仓提交种子包（先判断暂存区是否有变化，避免误报"提交完成"）
+    run('git add data/seed/stock_data_part*.zip', ROOT)
+    code, staged = run('git diff --cached --name-only', ROOT)
+    if not staged.strip():
         print("主仓种子包无变化，跳过")
         return 0
+    run('git commit -m "每日种子包保鲜(自动)"', ROOT)
     print("主仓提交完成")
 
     # 2) 同步到部署仓
@@ -49,8 +50,10 @@ def main():
     run('git fetch origin master && git reset -q origin/master', DEPLOY_DIR)
     run(f'"{py}" "{MIRROR}"', DEPLOY_DIR, capture=False)
     # 只提交种子包（避免带入无关临时文件）
-    run('git add data/seed/stock_data_part*.zip && '
-        'git commit -m "每日种子包保鲜(自动)"', DEPLOY_DIR)
+    run('git add data/seed/stock_data_part*.zip', DEPLOY_DIR)
+    _, staged2 = run('git diff --cached --name-only', DEPLOY_DIR)
+    if staged2.strip():
+        run('git commit -m "每日种子包保鲜(自动)"', DEPLOY_DIR)
     code, out = run('git push origin master', DEPLOY_DIR)
     if code != 0:
         print(f"推送失败: {out[:200]}")
