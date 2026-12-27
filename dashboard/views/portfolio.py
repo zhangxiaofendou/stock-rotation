@@ -1032,14 +1032,40 @@ def _set_editing_tx(tid: int):
 def _render_transactions(service: PortfolioHoldings):
     with st.expander("📝 逐笔操作记录（账本维护入口，默认收起）", expanded=False):
         render_src_badge("derived", base=["user"])
-        st.caption("同一标的的多次操作会自动聚合；修改或删除流水后，当前持仓会重新计算。点「编辑」才展开该笔表单，减少页面组件数，删除/修改更顺滑。")
+        st.caption("同一标的的多次操作会自动聚合；修改或删除流水后，当前持仓会重新计算。点「编辑」才展开该笔表单，减少页面组件数，删除/修改更顺滑。已清仓标的可用「一键删除全部记录」清空该标的全部流水。")
         transactions = service.transactions()
         if transactions.empty:
             st.caption("暂无实际操作记录。")
             return
         editing_id = st.session_state.get("editing_tx_id")
+        confirm_code = st.session_state.get("confirm_del_code")
         for code, group in transactions.groupby("security_code", sort=False):
-            with st.expander(f"{code} · {group.iloc[0]['security_name']}（{len(group)} 笔）"):
+            code_s = str(code)
+            name = group.iloc[0]["security_name"]
+            with st.expander(f"{code_s} · {name}（{len(group)} 笔）"):
+                # 一键批量删除（二次确认，避免误删整只标的）
+                if st.button(f"🗑️ 一键删除 {code_s} 的全部 {len(group)} 笔记录",
+                             key=f"del_all_{code_s}"):
+                    st.session_state["confirm_del_code"] = code_s
+                    st.rerun()  # 点击只跑一轮，需 rerun 才能显示下方的二次确认
+                if confirm_code == code_s:
+                    st.warning(f"确定要删除 **{code_s} · {name}** 的全部 {len(group)} 笔记录吗？删除后无法恢复，当前持仓会重新计算。")
+                    cc1, cc2, _ = st.columns([1, 1, 2])
+                    with cc1:
+                        if st.button("✅ 确认全部删除", key=f"confirm_del_all_{code_s}", type="primary"):
+                            try:
+                                n = service.delete_transactions_by_code(code_s)
+                                st.session_state.pop("confirm_del_code", None)
+                                if st.session_state.get("editing_tx_id") in {int(x) for x in group["id"]}:
+                                    st.session_state.pop("editing_tx_id", None)
+                                st.toast(f"已删除 {code_s} 的全部 {n} 笔记录并重新聚合")
+                                st.rerun()
+                            except Exception as exc:
+                                st.error(f"批量删除失败：{exc}")
+                    with cc2:
+                        if st.button("取消", key=f"cancel_del_all_{code_s}"):
+                            st.session_state.pop("confirm_del_code", None)
+                            st.rerun()
                 for _, row in group.iterrows():
                     tid = int(row["id"])
                     st.write(f"{row['trade_date']}｜{'买入' if row['side']=='BUY' else '卖出' if row['side']=='SELL' else '调账'}｜数量 {row['quantity']:g}｜价格 ¥{row['price']:.4f}")

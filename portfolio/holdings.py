@@ -144,6 +144,14 @@ class PortfolioHoldings:
             raise ValueError("持仓操作必须指定 user_id（当前用户未登录？）")
         self.store.delete_portfolio_transaction(int(transaction_id), user_id=self.user_id)
 
+    def delete_transactions_by_code(self, security_code: str) -> int:
+        """一键删除某标的的全部流水并重建持仓，返回删除笔数。"""
+        if not self.user_id:
+            raise ValueError("持仓操作必须指定 user_id（当前用户未登录？）")
+        return self.store.delete_portfolio_transactions_by_code(
+            str(security_code).strip(), user_id=self.user_id
+        )
+
     def summary(self) -> dict:
         """仅按成本统计当前账本概览；市值、浮盈亏需由行情层后续补全。"""
         positions = self.positions()

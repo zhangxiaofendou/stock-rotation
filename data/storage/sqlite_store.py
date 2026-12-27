@@ -1115,6 +1115,29 @@ class SQLiteStore:
         except Exception: conn.rollback(); raise
         finally: conn.close()
 
+    def delete_portfolio_transactions_by_code(self, security_code: str, user_id: str = "") -> int:
+        """按标的批量删除该用户此代码的全部流水，并重建（无流水则清除）持仓。
+
+        返回删除笔数。用于一键清空已清仓标的的全部历史记录，避免逐笔删除。
+        """
+        code = str(security_code).strip()
+        conn = self._get_conn()
+        try:
+            conn.execute("BEGIN")
+            cur = conn.execute(
+                "DELETE FROM portfolio_transactions WHERE user_id = ? AND security_code = ?",
+                (str(user_id), code),
+            )
+            n = cur.rowcount or 0
+            self._rebuild_portfolio_position(conn, user_id, code)
+            conn.commit()
+            return n
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
     # ============================================================
     # 信号事件账本
     # ============================================================
