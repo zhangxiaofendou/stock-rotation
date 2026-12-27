@@ -22,6 +22,7 @@ import re
 import time
 import json
 import urllib.request
+import urllib.error
 from typing import Optional
 import pandas as pd
 
@@ -151,6 +152,11 @@ class THSDataSource(BaseDataSource):
             try:
                 req = urllib.request.Request(url, headers=_HEADERS)
                 return urllib.request.urlopen(req, timeout=timeout).read().decode("utf-8", "ignore")
+            except urllib.error.HTTPError as e:
+                # 403/404/502 是服务端明确拒绝或路由不可用，重试无意义，
+                # 且每次指数退避 ~14s 会把全市场补齐拖到超时；立即放行让上层兜底。
+                logger.debug("THS HTTP %s 放弃重试 %s", e.code, url)
+                return None
             except Exception as e:  # noqa: BLE001
                 logger.debug("THS 请求失败 %s: %s", url, e)
                 if attempt < self._retries:
@@ -336,13 +342,139 @@ class THSDataSource(BaseDataSource):
     def get_em_industry_cons(self, symbol: str, *args, **kwargs):
         return self._fb("get_em_industry_cons", symbol, *args, **kwargs)
 
+    def _tencent_kline(self, code: str) -> Optional[pd.DataFrame]:
+        """腾讯前复权日线兜底（同花顺+东财同时失效时使用）。
+
+        2026-12-24 起东财行情接口全线 RemoteDisconnected，同花顺个股 last800.js
+        也间歇 502/403，双层同时失效导致个股日线大面积停在旧交易日；腾讯
+        ``web.ifzq.gtimg.cn`` 稳定可用，且 qfq 收盘与同花顺/本地 parquet 一致
+        （实测 6 只中 5 只逐日完全一致）。返回与 _ths_kline 相同的中文列 schema。
+
+        注意：腾讯单次最多返回 640 根，故此处仅作兜底来源；调用方（build_stock_hist）
+        须按日期增量合并保存，避免用 640 根覆盖本地已有的 800 根历史。
+        """
+        mk = ("sh" if code.startswith("6") else "sz") + code
+        url = ("https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
+               f"?param={mk},day,,,640,qfq")
+        raw = self._http_get(url, timeout=12)
+        if not raw:
+            return None
+        try:
+            obj = json.loads(raw)
+            node = (obj.get("data") or {}).get(mk) or {}
+            arr = node.get("qfqday") or node.get("day") or []
+        except Exception as e:  # noqa: BLE001
+            logger.debug("腾讯 K 线解析失败 %s: %s", code, e)
+            return None
+        if not arr:
+            return None
+        rows = []
+        prev_close = None
+        for item in arr:
+            if len(item) < 6:
+                continue
+            try:
+                d = str(item[0]).replace("-", "")  # 腾讯为 YYYY-MM-DD，统一去掉横杠再切片
+                o = _to_float(item[1]); c = _to_float(item[2])
+                h = _to_float(item[3]); l = _to_float(item[4])
+                v = _to_float(item[5]) * 100.0  # 腾讯量为「手」，统一为「股」
+            except (ValueError, IndexError, TypeError):
+                continue
+            if prev_close:
+                pct = (c - prev_close) / prev_close * 100.0
+                chg = c - prev_close
+                amp = (h - l) / prev_close * 100.0
+            else:
+                pct = chg = amp = 0.0
+            rows.append({
+                "date": f"{d[:4]}-{d[4:6]}-{d[6:8]}",
+                "open": o, "close": c, "high": h, "low": l,
+                "volume": v, "amount": None,
+                "amplitude": round(amp, 4), "pct_change": round(pct, 4),
+                "change": round(chg, 4), "turnover": None,
+            })
+            prev_close = c
+        if not rows:
+            return None
+        df = pd.DataFrame(rows, columns=_KLINE_EN)
+        return df.rename(columns=_CN_COLS)
+
+    def _sina_kline(self, code: str) -> Optional[pd.DataFrame]:
+        """新浪日线兜底（同花顺 + 腾讯均限流时使用）。
+
+        2026-12-27 实测：高并发补齐时腾讯也会限流返回非 JSON，而新浪
+        ``quotes.sina.cn`` 稳定可取 1000 根、末日到最新交易日、量纲为股。
+        新浪为不复权价，但与前复权在「最后一根（基准日）」一致；调用方按日期
+        增量追加（只写末日之后的新行），故仅补末尾 2–3 天不引入口径断裂。
+        """
+        mk = ("sh" if code.startswith("6") else "sz") + code
+        url = ("https://quotes.sina.cn/cn/api/openapi.php/CN_MarketDataService.getKLineData"
+               f"?symbol={mk}&scale=240&ma=no&datalen=640")
+        raw = self._http_get(url, timeout=12)
+        if not raw:
+            return None
+        try:
+            arr = json.loads(raw).get("result", {}).get("data") or []
+        except Exception as e:  # noqa: BLE001
+            logger.debug("新浪 K 线解析失败 %s: %s", code, e)
+            return None
+        if not arr:
+            return None
+        rows = []
+        prev_close = None
+        for item in arr:
+            try:
+                d = str(item["day"]).replace("-", "")
+                o = _to_float(item["open"]); c = _to_float(item["close"])
+                h = _to_float(item["high"]); l = _to_float(item["low"])
+                v = _to_float(item["volume"])  # 新浪量已是「股」
+            except (ValueError, KeyError, IndexError, TypeError):
+                continue
+            if prev_close:
+                pct = (c - prev_close) / prev_close * 100.0
+                chg = c - prev_close
+                amp = (h - l) / prev_close * 100.0
+            else:
+                pct = chg = amp = 0.0
+            rows.append({
+                "date": f"{d[:4]}-{d[4:6]}-{d[6:8]}",
+                "open": o, "close": c, "high": h, "low": l,
+                "volume": v, "amount": None,
+                "amplitude": round(amp, 4), "pct_change": round(pct, 4),
+                "change": round(chg, 4), "turnover": None,
+            })
+            prev_close = c
+        if not rows:
+            return None
+        df = pd.DataFrame(rows, columns=_KLINE_EN)
+        return df.rename(columns=_CN_COLS)
+
     def get_stock_hist(self, symbol: str, start: str = "", end: str = "",
                        adjust: str = "qfq") -> Optional[pd.DataFrame]:
         code = _norm_stock_code(symbol)
         if not code:
             return None
+        # 2026-12-27：榜单/判断链路口径只认沪深 A 股；B 股(900/200)、北交所
+        # (43/83/87/92)、三板等四源均拿不到，若继续走兜底链会落到东财 3 次重试
+        # (~14s/只)，把全市场补齐拖垮。这里直接快速返回 None。
+        from data.build_stock_hist import _is_a_share
+        if not _is_a_share(code):
+            return None
         df = self._ths_kline("hs", code)
         if df is not None and not df.empty:
+            return df
+        # 2026-12-27 顺序优化：同花顺失败后**优先新浪**而非腾讯。
+        # 实测高并发补齐时腾讯会限流返回非 JSON，_http_get 的 3 次退避重试
+        # （~14s/只）会把每轮补齐拖到时间预算耗尽；新浪稳定可取 1000 根、
+        # 无限流、单次请求即返回，故提到前面。腾讯降为次级兜底，东财最后
+        # （2026-12-24 起全线断连，回退它只会白等 ~14s）。
+        df = self._sina_kline(code)
+        if df is not None and not df.empty:
+            logger.info("同花顺个股 %s 失败，已启用新浪兜底（%d 条）", code, len(df))
+            return df
+        df = self._tencent_kline(code)
+        if df is not None and not df.empty:
+            logger.info("同花顺/新浪个股 %s 失败，已启用腾讯 qfq 兜底（%d 条）", code, len(df))
             return df
         return self._fb("get_stock_hist", symbol, start, end, adjust)
 

@@ -220,12 +220,16 @@ def reference_date() -> str:
         files = [f for f in os.listdir(idx_dir)
                  if f.endswith(".parquet") and not f.startswith("benchmark_")]
         latest = ""
-        for f in files[:8]:  # 抽样足够：同一天更新的写盘
+        # 2026-12-27 修复：不再只抽样前 8 个文件。当日仅 20/95 个板块 K 线更新到
+        # 12-25，前 8 个恰好都是旧日 12-23 → reference_date 低估为 12-23，导致
+        # 4913 只末日=12-23 的个股被判「已最新」跳过、个股补齐永远不触发。
+        # 全量只读日期列（95 个小文件约 1s）取最大值，真实反映最新交易日。
+        for f in files:
             try:
                 df = pd.read_parquet(os.path.join(idx_dir, f), columns=["日期"])
             except Exception:
                 try:
-                    df = pd.read_parquet(os.path.join(idx_dir, f))
+                    df = pd.read_parquet(os.path.join(idx_dir, f), columns=["date"])
                 except Exception:
                     continue
             col = "日期" if "日期" in df.columns else ("date" if "date" in df.columns else None)
@@ -560,12 +564,38 @@ def build(codes, days: int = 400, workers: int = 8, max_codes: int = None,
 
     deadline = started + max(10.0, float(budget))
 
+    def _merge_save(code: str, df: pd.DataFrame) -> None:
+        """按日期增量追加，保留本地已有历史，避免兜底源 640 根覆盖 800 根历史
+        或混用两个数据源造成口径断裂（2026-12-24 腾讯兜底引入）。
+        """
+        if "date" not in df.columns or df.empty:
+            store.save_stock_hist(code, df)
+            return
+        local_end = _existing_max_date(store, code)
+        new_end = str(df["date"].max())[:10]
+        if not local_end or new_end <= local_end:
+            # 本地无数据或新数据不比本地新 → 幂等不动
+            if not local_end:
+                store.save_stock_hist(code, df)
+            return
+        old = store.load_stock_hist(code)
+        if old is None or old.empty or "date" not in old.columns:
+            store.save_stock_hist(code, df)
+            return
+        old["date"] = old["date"].astype(str).str[:10]
+        add = df[df["date"].astype(str).str[:10] > local_end].copy()
+        if add.empty:
+            return
+        merged = pd.concat([old, add], ignore_index=True)
+        merged = merged.sort_values("date").drop_duplicates(subset=["date"], keep="last")
+        store.save_stock_hist(code, merged.reset_index(drop=True))
+
     def _work(code):
         try:
             df = _fetch_one(code, days)
             if df is None or df.empty or len(df) < 30:
                 return code, 0
-            store.save_stock_hist(code, df)
+            _merge_save(code, df)
             return code, len(df)
         except Exception as e:  # noqa: BLE001
             logger.debug(f"个股 {code} 日线抓取失败: {e}")
