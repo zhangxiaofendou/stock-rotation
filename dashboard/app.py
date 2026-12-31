@@ -49,6 +49,15 @@ PIPELINE_PROGRESS_PATH = LOG_DIR / "pipeline_progress.json"
 # 云端新部署时 logs/ 目录可能不存在，必须先创建，否则进度文件写入会静默失败
 LOG_DIR.mkdir(parents=True, exist_ok=True)
 
+# 云端常驻定时更新（2026-12-31 用户选方案 B）：进程级单例 daemon 线程，
+# 仅 /mnt/workspace 云端环境启用；Streamlit 每次 rerun 重跑本脚本，靠模块级
+# 守卫保证只启一个线程。不依赖用户打开页面或本机开机，云端自己把数据补到最新。
+try:
+    from data.cloud_scheduler import ensure_started as _ensure_cloud_scheduler
+    _ensure_cloud_scheduler()
+except Exception:  # noqa: BLE001  定时器失败绝不影响页面加载
+    logger.warning("云端定时更新线程启动失败（不影响页面）", exc_info=True)
+
 
 def _load_progress() -> Dict[str, Any]:
     try:
