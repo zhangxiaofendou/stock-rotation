@@ -179,6 +179,13 @@ def _run_pipeline_once() -> str:
         "pid": os.getpid(),
         "source": "cloud_scheduler",
     })
+    # 与 dashboard.app::_background_pipeline_run 一致：2vCPU 云端下把进程 nice 让出，
+    # 避免定时器跑重管线时把 Streamlit 页面主线程饿死（用户感知为「卡死/登录慢」）。
+    try:
+        if hasattr(os, "nice"):
+            os.nice(10)
+    except Exception:  # noqa: BLE001
+        pass
     handler = _ProgressHandler()
     root = logging.getLogger()
     root.addHandler(handler)

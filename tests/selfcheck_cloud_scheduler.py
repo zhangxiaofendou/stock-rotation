@@ -118,6 +118,10 @@ def main():
             with patch.dict(os.environ, {"CLOUD_AUTO_UPDATE": "0"}):
                 check("禁用时 ensure_started 不启线程", cs.ensure_started() is False)
 
+    # 降优先级断言（2vCPU 云端下跑管线时不饿死页面）
+    cs_src = Path("data/cloud_scheduler.py").read_text(encoding="utf-8")
+    check("定时器跑管线时降低进程优先级", "os.nice(10)" in cs_src)
+
     # 入口接入断言（防假绿：若移除 dashboard/app.py 的启动调用则 FAIL）
     app_src = Path("dashboard/app.py").read_text(encoding="utf-8")
     check("入口模块级启动定时器", "ensure_started" in app_src and "cloud_scheduler" in app_src)
